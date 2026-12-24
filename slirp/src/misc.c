@@ -8,22 +8,22 @@
 #include <sys/un.h>
 #endif
 
-inline void insque(void *a, void *b)
+void slirp_insque(void *a, void *b)
 {
-    register struct quehead *element = (struct quehead *)a;
-    register struct quehead *head = (struct quehead *)b;
+    register struct slirp_quehead *element = (struct slirp_quehead *)a;
+    register struct slirp_quehead *head = (struct slirp_quehead *)b;
     element->qh_link = head->qh_link;
-    head->qh_link = (struct quehead *)element;
-    element->qh_rlink = (struct quehead *)head;
-    ((struct quehead *)(element->qh_link))->qh_rlink =
-        (struct quehead *)element;
+    head->qh_link = (struct slirp_quehead *)element;
+    element->qh_rlink = (struct slirp_quehead *)head;
+    ((struct slirp_quehead *)(element->qh_link))->qh_rlink =
+        (struct slirp_quehead *)element;
 }
 
-inline void remque(void *a)
+void slirp_remque(void *a)
 {
-    register struct quehead *element = (struct quehead *)a;
-    ((struct quehead *)(element->qh_link))->qh_rlink = element->qh_rlink;
-    ((struct quehead *)(element->qh_rlink))->qh_link = element->qh_link;
+    register struct slirp_quehead *element = (struct slirp_quehead *)a;
+    ((struct slirp_quehead *)(element->qh_link))->qh_rlink = element->qh_rlink;
+    ((struct slirp_quehead *)(element->qh_rlink))->qh_link = element->qh_link;
     element->qh_rlink = NULL;
 }
 
@@ -77,26 +77,27 @@ int remove_guestfwd(struct gfwd_list **ex_ptr, struct in_addr addr, int port)
     return -1;
 }
 
-static int slirp_socketpair_with_oob(int sv[2])
+static int slirp_socketpair_with_oob(slirp_os_socket sv[2])
 {
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_port = 0,
-        .sin_addr.s_addr = INADDR_ANY,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
     };
     socklen_t addrlen = sizeof(addr);
-    int ret, s;
+    int ret;
+    slirp_os_socket s;
 
-    sv[1] = -1;
+    sv[1] = SLIRP_INVALID_SOCKET;
     s = slirp_socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0 || bind(s, (struct sockaddr *)&addr, addrlen) < 0 ||
+    if (not_valid_socket(s) || bind(s, (struct sockaddr *)&addr, addrlen) < 0 ||
         listen(s, 1) < 0 ||
         getsockname(s, (struct sockaddr *)&addr, &addrlen) < 0) {
         goto err;
     }
 
     sv[1] = slirp_socket(AF_INET, SOCK_STREAM, 0);
-    if (sv[1] < 0) {
+    if (not_valid_socket(sv[1])) {
         goto err;
     }
     /*
@@ -122,8 +123,8 @@ static int slirp_socketpair_with_oob(int sv[2])
     return 0;
 
 err:
-    g_critical("slirp_socketpair(): %s", strerror(errno));
-    if (s >= 0) {
+    g_critical("slirp_socketpair(): %s", g_strerror(errno));
+    if (have_valid_socket(s)) {
         closesocket(s);
     }
     if (sv[1] >= 0) {
@@ -144,13 +145,19 @@ static void fork_exec_child_setup(gpointer data)
 
     /* POSIX is obnoxious about SIGCHLD specifically across exec() */
     signal(SIGCHLD, SIG_DFL);
+#else
+#ifdef GLIB_UNUSED_PARAM
+    GLIB_UNUSED_PARAM(data);
+#endif
 #endif
 }
 
+#ifdef __GNUC__
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 
-#if 1
+#if !GLIB_CHECK_VERSION(2, 58, 0)
 typedef struct SlirpGSpawnFds {
     GSpawnChildSetupFunc child_setup;
     gpointer user_data;
@@ -177,7 +184,7 @@ g_spawn_async_with_fds_slirp(const gchar *working_directory, gchar **argv,
                              gpointer user_data, GPid *child_pid, gint stdin_fd,
                              gint stdout_fd, gint stderr_fd, GError **error)
 {
-#if 0
+#if GLIB_CHECK_VERSION(2, 58, 0)
     return g_spawn_async_with_fds(working_directory, argv, envp, flags,
                                   child_setup, user_data, child_pid, stdin_fd,
                                   stdout_fd, stderr_fd, error);
@@ -198,14 +205,17 @@ g_spawn_async_with_fds_slirp(const gchar *working_directory, gchar **argv,
 #define g_spawn_async_with_fds(wd, argv, env, f, c, d, p, ifd, ofd, efd, err) \
     g_spawn_async_with_fds_slirp(wd, argv, env, f, c, d, p, ifd, ofd, efd, err)
 
+#ifdef __GNUC__
 #pragma GCC diagnostic pop
+#endif
 
 int fork_exec(struct socket *so, const char *ex)
 {
     GError *err = NULL;
     gint argc = 0;
     gchar **argv = NULL;
-    int opt, sp[2];
+    int opt;
+    slirp_os_socket sp[2];
 
     DEBUG_CALL("fork_exec");
     DEBUG_ARG("so = %p", so);
@@ -218,6 +228,8 @@ int fork_exec(struct socket *so, const char *ex)
     if (!g_shell_parse_argv(ex, &argc, &argv, &err)) {
         g_critical("fork_exec invalid command: %s\nerror: %s", ex, err->message);
         g_error_free(err);
+        closesocket(sp[0]);
+        closesocket(sp[1]);
         return 0;
     }
 
@@ -239,9 +251,9 @@ int fork_exec(struct socket *so, const char *ex)
     closesocket(sp[1]);
     slirp_socket_set_fast_reuse(so->s);
     opt = 1;
-    setsockopt(so->s, SOL_SOCKET, SO_OOBINLINE, &opt, sizeof(int));
+    setsockopt(so->s, SOL_SOCKET, SO_OOBINLINE, (const void *) &opt, sizeof(int));
     slirp_set_nonblock(so->s);
-    so->slirp->cb->register_poll_fd(so->s, so->slirp->opaque);
+    slirp_register_poll_socket(so);
     return 1;
 }
 
@@ -263,27 +275,32 @@ int open_unix(struct socket *so, const char *unixpath)
     }
 
     s = slirp_socket(PF_UNIX, SOCK_STREAM, 0);
-    if (s < 0) {
-        g_critical("open_unix(): %s", strerror(errno));
+    if (not_valid_socket(s)) {
+        g_critical("open_unix(): %s", g_strerror(errno));
         return 0;
     }
 
     if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        g_critical("open_unix(): %s", strerror(errno));
+        g_critical("open_unix(): %s", g_strerror(errno));
         closesocket(s);
         return 0;
     }
 
     so->s = s;
     slirp_set_nonblock(so->s);
-    so->slirp->cb->register_poll_fd(so->s, so->slirp->opaque);
+    slirp_register_poll_socket(so);
 
     return 1;
 #else
+#ifdef GLIB_UNUSED_PARAM
+    GLIB_UNUSED_PARAM(so);
+    GLIB_UNUSED_PARAM(unixpath);
+#endif
     g_assert_not_reached();
 #endif
 }
 
+SLIRP_EXPORT
 char *slirp_connection_info(Slirp *slirp)
 {
     GString *str = g_string_new(NULL);
@@ -301,6 +318,7 @@ char *slirp_connection_info(Slirp *slirp)
     uint16_t dst_port;
     struct socket *so;
     const char *state;
+    char addr[INET_ADDRSTRLEN];
     char buf[20];
 
     g_string_append_printf(str,
@@ -329,11 +347,12 @@ char *slirp_connection_info(Slirp *slirp)
             dst_port = so->so_fport;
         }
         slirp_fmt0(buf, sizeof(buf), "  TCP[%s]", state);
-        g_string_append_printf(str, "%-19s %3d %15s %5d ", buf, so->s,
-                               src.sin_addr.s_addr ? inet_ntoa(src.sin_addr) :
-                                                     "*",
+        g_string_append_printf(str, "%-19s %3"SLIRP_PRIfd" %15s %5d ", buf, so->s,
+                               src.sin_addr.s_addr ?
+                               inet_ntop(AF_INET, &src.sin_addr, addr, sizeof(addr)) : "*",
                                ntohs(src.sin_port));
-        g_string_append_printf(str, "%15s %5d %5d %5d\n", inet_ntoa(dst_addr),
+        g_string_append_printf(str, "%15s %5d %5d %5d\n",
+                               inet_ntop(AF_INET, &dst_addr, addr, sizeof(addr)),
                                ntohs(dst_port), so->so_rcv.sb_cc,
                                so->so_snd.sb_cc);
     }
@@ -353,11 +372,12 @@ char *slirp_connection_info(Slirp *slirp)
             dst_addr = so->so_faddr;
             dst_port = so->so_fport;
         }
-        g_string_append_printf(str, "%-19s %3d %15s %5d ", buf, so->s,
-                               src.sin_addr.s_addr ? inet_ntoa(src.sin_addr) :
-                                                     "*",
+        g_string_append_printf(str, "%-19s %3"SLIRP_PRIfd" %15s %5d ", buf, so->s,
+                               src.sin_addr.s_addr ?
+                               inet_ntop(AF_INET, &src.sin_addr, addr, sizeof(addr)) : "*",
                                ntohs(src.sin_port));
-        g_string_append_printf(str, "%15s %5d %5d %5d\n", inet_ntoa(dst_addr),
+        g_string_append_printf(str, "%15s %5d %5d %5d\n",
+                               inet_ntop(AF_INET, &dst_addr, addr, sizeof(addr)),
                                ntohs(dst_port), so->so_rcv.sb_cc,
                                so->so_snd.sb_cc);
     }
@@ -367,16 +387,18 @@ char *slirp_connection_info(Slirp *slirp)
                    (so->so_expire - curtime) / 1000);
         src.sin_addr = so->so_laddr;
         dst_addr = so->so_faddr;
-        g_string_append_printf(str, "%-19s %3d %15s  -    ", buf, so->s,
-                               src.sin_addr.s_addr ? inet_ntoa(src.sin_addr) :
-                                                     "*");
-        g_string_append_printf(str, "%15s  -    %5d %5d\n", inet_ntoa(dst_addr),
+        g_string_append_printf(str, "%-19s %3"SLIRP_PRIfd" %15s  -    ", buf, so->s,
+                               src.sin_addr.s_addr ?
+                               inet_ntop(AF_INET, &src.sin_addr, addr, sizeof(addr)) : "*");
+        g_string_append_printf(str, "%15s  -    %5d %5d\n",
+                               inet_ntop(AF_INET, &dst_addr, addr, sizeof(addr)),
                                so->so_rcv.sb_cc, so->so_snd.sb_cc);
     }
 
     return g_string_free(str, FALSE);
 }
 
+SLIRP_EXPORT
 char *slirp_neighbor_info(Slirp *slirp)
 {
     GString *str = g_string_new(NULL);
@@ -422,7 +444,7 @@ char *slirp_neighbor_info(Slirp *slirp)
 int slirp_bind_outbound(struct socket *so, unsigned short af)
 {
     int ret = 0;
-    struct sockaddr *addr = NULL;
+    const struct sockaddr *addr = NULL;
     int addr_size = 0;
 
     if (af == AF_INET && so->slirp->outbound_addr != NULL) {

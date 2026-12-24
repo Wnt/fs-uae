@@ -232,6 +232,8 @@ static int uae_slirp_add_poll(int fd, int events, void *opaque)
 static int uae_slirp_get_revents(int idx, void *opaque)
 {
 	// printf("uae_slirp_get_revents idx=%d\n", idx);
+	if (idx < 0 || idx >= pfd_len)
+		return 0;
 	return uae_slirp_poll_to_slirp(pfd[idx].revents);
 }
 
@@ -424,7 +426,7 @@ int uae_slirp_init(void)
 	inet_pton(AF_INET,"10.0.2.0", &(cfg->vnetwork));
 	inet_pton(AF_INET,"255.255.255.0", &(cfg->vnetmask));
 	inet_pton(AF_INET,"10.0.2.2", &(cfg->vhost));
-	cfg->in6_enabled = 1;
+	cfg->in6_enabled = 0; // no guest on this card speaks IPv6
 	inet_pton(AF_INET6, "fd00::", &cfg->vprefix_addr6);
 	cfg->vprefix_len = 64;
 	inet_pton(AF_INET6, "fd00::2", &cfg->vhost6);

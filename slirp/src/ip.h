@@ -36,6 +36,13 @@
 
 #include <glib.h>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#endif
+
 #if G_BYTE_ORDER == G_BIG_ENDIAN
 #undef NTOHL
 #undef NTOHS
@@ -71,8 +78,9 @@ typedef uint32_t n_long; /* long as received from the net */
 /*
  * Structure of an internet header, naked of options.
  */
+SLIRP_PACKED_BEGIN
 struct ip {
-#if G_BYTE_ORDER == G_BIG_ENDIAN
+#if (G_BYTE_ORDER == G_BIG_ENDIAN) && !defined(_MSC_VER)
     uint8_t ip_v : 4, /* version */
         ip_hl : 4; /* header length */
 #else
@@ -90,7 +98,7 @@ struct ip {
     uint8_t ip_p; /* protocol */
     uint16_t ip_sum; /* checksum */
     struct in_addr ip_src, ip_dst; /* source and dest address */
-} SLIRP_PACKED;
+} SLIRP_PACKED_END;
 
 #define IP_MAXPACKET 65535 /* maximum packet size */
 
@@ -134,11 +142,12 @@ struct ip {
 /*
  * Time stamp option structure.
  */
+SLIRP_PACKED_BEGIN
 struct ip_timestamp {
     uint8_t ipt_code; /* IPOPT_TS */
     uint8_t ipt_len; /* size of structure (variable) */
     uint8_t ipt_ptr; /* index of current entry */
-#if G_BYTE_ORDER == G_BIG_ENDIAN
+#if (G_BYTE_ORDER == G_BIG_ENDIAN) && !defined(_MSC_VER)
     uint8_t ipt_oflw : 4, /* overflow counter */
         ipt_flg : 4; /* flags, see below */
 #else
@@ -152,7 +161,7 @@ struct ip_timestamp {
             n_long ipt_time;
         } ipt_ta[1];
     } ipt_timestamp;
-} SLIRP_PACKED;
+} SLIRP_PACKED_END;
 
 /* flag bits for ipt_flg */
 #define IPOPT_TS_TSONLY 0 /* timestamps only */
@@ -179,14 +188,16 @@ struct ip_timestamp {
 #define IP_MSS 576 /* default maximum segment size */
 
 #if GLIB_SIZEOF_VOID_P == 4
+SLIRP_PACKED_BEGIN
 struct mbuf_ptr {
     struct mbuf *mptr;
     uint32_t dummy;
-} SLIRP_PACKED;
+} SLIRP_PACKED_END;
 #else
+SLIRP_PACKED_BEGIN
 struct mbuf_ptr {
     struct mbuf *mptr;
-} SLIRP_PACKED;
+} SLIRP_PACKED_END;
 #endif
 struct qlink {
     void *next, *prev;
@@ -195,6 +206,7 @@ struct qlink {
 /*
  * Overlay for ip header used by other protocols (tcp, udp).
  */
+SLIRP_PACKED_BEGIN
 struct ipovly {
     struct mbuf_ptr ih_mbuf; /* backpointer to mbuf */
     uint8_t ih_x1; /* (unused) */
@@ -202,17 +214,15 @@ struct ipovly {
     uint16_t ih_len; /* protocol length */
     struct in_addr ih_src; /* source internet address */
     struct in_addr ih_dst; /* destination internet address */
-} SLIRP_PACKED;
+} SLIRP_PACKED_END;
 
 /*
  * Ip reassembly queue structure.  Each fragment
  * being reassembled is attached to one of these structures.
  * They are timed out after ipq_ttl drops to 0, and may also
  * be reclaimed if memory becomes tight.
- * size 28 bytes
  */
 struct ipq {
-    struct qlink frag_link; /* to ip headers of fragments */
     struct qlink ip_link; /* to other reass headers */
     uint8_t ipq_ttl; /* time for reass q to live */
     uint8_t ipq_p; /* protocol of this fragment */
@@ -220,23 +230,51 @@ struct ipq {
     struct in_addr ipq_src, ipq_dst;
 };
 
-/*
- * Ip header, when holding a fragment.
- *
- * Note: ipf_link must be at same offset as frag_link above
- */
-struct ipasfrag {
-    struct qlink ipf_link;
-    struct ip ipf_ip;
+struct ipas {
+    struct qlink link;
+    union {
+        struct ipq ipq;
+        struct ip ipf_ip;
+    };
 };
-
-G_STATIC_ASSERT(offsetof(struct ipq, frag_link) ==
-                offsetof(struct ipasfrag, ipf_link));
 
 #define ipf_off ipf_ip.ip_off
 #define ipf_tos ipf_ip.ip_tos
 #define ipf_len ipf_ip.ip_len
-#define ipf_next ipf_link.next
-#define ipf_prev ipf_link.prev
+
+static inline bool in_martian(const uint32_t ip)
+{
+    return (ip & IN_CLASSA_NET) == (INADDR_LOOPBACK & IN_CLASSA_NET)
+#ifdef IN_EXPERIMENTAL
+        || (IN_EXPERIMENTAL(ip) && ip != INADDR_BROADCAST)
+#endif
+           ;
+}
+
+static inline bool in_martian_source(const uint32_t src)
+{
+    return in_martian(src)
+        || IN_MULTICAST(src)
+#ifdef IN_CLASSE
+        || IN_CLASSE(src)
+#endif
+#ifdef IN_BADCLASS
+        || IN_BADCLASS(src)
+#endif
+        ;
+}
+
+static inline bool in_martian_destination(const uint32_t dst)
+{
+    return in_martian(dst)
+        || !dst
+#ifdef IN_CLASSE
+        || (IN_CLASSE(dst) && dst != INADDR_BROADCAST)
+#endif
+#ifdef IN_BADCLASS
+        || (IN_BADCLASS(dst) && dst != INADDR_BROADCAST)
+#endif
+        ;
+}
 
 #endif

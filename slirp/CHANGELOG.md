@@ -5,6 +5,205 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.9.9] - 2026-12-22
+
+### Security
+
+  - tcp_input: Avoid double-free when connect() fails with ECONNREFUSED
+
+### Fixed
+
+  - tftp: Only agree to a blksize that fits in one packet #112
+
+## [4.9.8] - 2026-12-03
+
+### Security
+
+  - Always enable keep alive probing for half-closed connections #110 #86
+
+### Fixed
+
+  - Fix freeing buffers on slirp_remove_hostfwd/slirp_remove_hostxfwd.
+  - tcp_connect: Fix closing the listening socket #108
+
+## [4.9.7] - 2026-10-30
+
+### Security
+
+  - ip6_icmp: Fix memory leak on ipv6 ping
+  - icmp_forward_error: Fix Out-of-Bounds Heap Read & Information Disclosure
+  - if_output: Fix Queue Pointer Corruption and Crash
+  - ARP/NDP: avoid adding records for multicast addresses and our addresses
+
+### Fixed
+
+  - Fix build with llvm
+  - bootp: Fix endianness of addition
+
+## [4.9.6] - 2026-10-25
+
+### Security
+
+  - Fix Buffer Underflow in `tftp_handle_rrq()` When Handling Empty Filename #100
+  - Fix Echo Reply Length Desynchronization in `icmp_receive()` and `icmp6_receive()` #105
+  - Reject martians
+  - tftp: check actual available room
+
+### Fixed
+
+  - Fix memory leak of tftp_server_name #99
+  - Fix Protocol Type Mismatch in `icmp6_receive()`: IPv4 `ICMP_UNREACH` Emitted as ICMPv6 #101
+  - Fix Double Socket Descriptor Leak in `fork_exec()` on Argument Parsing Failure #102
+  - Fix Socket Heap Memory & Buffer Leak in `slirp_state_load()` on Deserialization or Validation Failure #103
+  - Avoid Non-Reentrant Static Variable in `tcp_emu()` #104
+  - pingtest: use SLIRP_CONFIG_VERSION_MAX
+  - icmp: preserve guest TTL and forward traceroute ICMP errors !166
+  - dns: proxy DNS queries sent to the virtual gateway address !163
+  - tftp: Drop TFTP_BLOCKSIZE_MAX
+
+## [4.9.5] - 2026-09-22
+
+### Security
+
+  - Fix bounds-check in processing OEM commands (CVE-2026-95507)
+  - Fix bounds-check in dhcpv6 against MTU (CVE-2026-95508)
+
+### Fixed
+
+  - Fix blocking sendto on UDP ockets #97
+
+## [4.9.4] - 2026-08-25
+
+### Security
+
+  - Fix information leak on fragmented packets with different header lengths
+
+### Fixed
+
+  - Fix reporting oob output #95
+  - Fix buffer trimming to ip6-announced length #96
+
+## Changed
+
+  - slirp: permit guestfwd to vhost_addr/vnameserver_addr #81 #140
+
+## [4.9.3] - 2026-05-26
+
+### Fixed
+
+  - Fix migration break on incorrect vmstate retcode #94 !157
+
+## [4.9.2] - 2026-05-23
+
+### Security
+
+  - oob: cap urgent data count to what is actually available #93 (CVE-2026-9539)
+
+### Fixed
+
+  - honor dns server port number on macos !153
+  - cope with SO_ERROR possibly failing
+  - vmstate: pass on read/write errors for state
+  - fix port conflict #92
+  - tcp_sockclosed: Set linger timer on remaining closing states
+
+### Changed
+
+  - bootp: allow https for UEFI HTTP boot !156
+
+## [4.9.1] - 2025-05-28
+
+### Fixed
+
+  - meson: use boolean defaults for boolean options !149
+  - meson: specify that C++ is only used for host binaries !149
+  - meson: add dependency override for libslirp !150
+  - Do not link tests with libslirp.map #84
+  - apple: Fix getting IPv4 DNS server address when IPv4 and IPv4 are
+    interleaved #85
+  - Windows: Fix ICMP generation #87 #88
+  - tcp: Fix starting the linger2 timer on socket shutdown #86
+
+### Changed
+
+  - tcp: on input, reset TCPT_KEEP to TCPTV_KEEP_IDLE rather than
+    TCPTV_KEEPINTVL
+  - tcp: on input during init, reset TCPT_KEEP to TCPTV_KEEP_INIT
+  - tcp: Reduce linger time to two minutes
+
+## [4.9.0] - 2025-01-30
+
+### Added
+
+  - Add SlirpAddPollSocketCb and {,un}register_poll_socket that can be used from
+    SLIRP_CONFIG_VERSION_MAX 6 to properly support socket handles on win64.
+
+### Fixed
+
+  - bootp: Fill siaddr with tftp addr as per RFC2131 !135
+  - tcp_listen: Fix host forwarding on Windows !137
+  - tftp: Fix address returned in proxying #82 !147
+
+### Changed
+
+  - Fix build on mold #77
+  - Fix static linking !134
+  - slirp_os_socket abstraction for Windows !136
+  - cksum: Update implementation to include 64-bit computation support !144
+  - reduce compilation warnings on Windows !143
+
+## [4.8.0] - 2024-05-09
+
+## Security
+
+  - tcp: Fix testing for last fragment
+  - tftp: Fix use-after-free
+
+### Added
+
+  - Add support for Haiku !123
+  - ncsi: Add manufacturer's ID !122
+  - ncsi: Add Get Version ID command !122
+  - ncsi: Add out-of-band ethernet address !125
+  - ncsi: Add Mellanox Get Mac Address handler !125
+  - icmp6: Add echo request forwarding support
+  - Add fuzzing infrastructure
+
+### Fixed
+
+  - Fix missing cleanups
+  - windows: Build fixes
+  - ipv6: Use target address from Neighbor Advertisement !129
+  - dns: Reject domain-search when any entry ends with ".."
+  - dns: Use localhost as dns when /etc/resolv.conf empty !130
+  - icmp: Handle ICMP packets as IPPROTO_IP on BSD !133
+  - eth: pad ethernet frames to 60 bytes #34
+
+### Removed
+
+  - windows: Bump the minimum Windows version to Windows 7
+
+## [4.7.0] - 2022-04-26
+
+### Added
+
+  - Allow disabling the internal DHCP server !22
+  - icmp: Support falling back on trying a SOCK_RAW socket !92
+  - Support Unix sockets in hostfwd !103
+  - IPv6 DNS proxying support !110
+  - bootp: add support for UEFI HTTP boot !111
+  - New callback that supports CFI better !117
+
+### Fixed
+
+  - dhcp: Always send DHCP_OPT_LEN bytes in options !97
+  - Fix Haiku build !98 !99
+  - Fix memory leak when using libresolv !100
+  - Ensure sin6_scope_id is zero for global addresses !102
+  - resolv: fix IPv6 resolution on Darwin !104
+  - socket: Initialize so_type in socreate !109
+  - Handle ECONNABORTED from recv !116
+
 ## [4.6.1] - 2021-06-18
 
 ### Fixed
@@ -172,7 +371,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  - Standalone project, removing any QEMU dependency.
  - License clarifications.
 
-[Unreleased]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.6.1...master
+[Unreleased]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.9...master
+[4.9.9]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.8...v4.9.9
+[4.9.8]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.7...v4.9.8
+[4.9.7]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.6...v4.9.7
+[4.9.6]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.5...v4.9.6
+[4.9.5]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.4...v4.9.5
+[4.9.4]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.3...v4.9.4
+[4.9.3]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.2...v4.9.3
+[4.9.2]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.1...v4.9.2
+[4.9.1]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.9.0...v4.9.1
+[4.9.0]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.8.0...v4.9.0
+[4.8.0]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.7.0...v4.8.0
+[4.7.0]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.6.1...v4.7.0
 [4.6.1]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.6.0...v4.6.1
 [4.6.0]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.5.0...v4.6.0
 [4.5.0]: https://gitlab.freedesktop.org/slirp/libslirp/compare/v4.4.0...v4.5.0

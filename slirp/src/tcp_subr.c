@@ -59,12 +59,6 @@ void tcp_cleanup(Slirp *slirp)
     }
 }
 
-/*
- * Create template to be used to send tcp packets on a connection.
- * Call after host entry created, fills
- * in a skeletal tcp/ip header, minimizing the amount of work
- * necessary when the connection is used.
- */
 void tcp_template(struct tcpcb *tp)
 {
     struct socket *so = tp->t_socket;
@@ -246,11 +240,6 @@ void tcp_respond(struct tcpcb *tp, struct tcpiphdr *ti, struct mbuf *m,
     }
 }
 
-/*
- * Create a new TCP control block, making an
- * empty reassembly queue and hooking it to the argument
- * protocol control block.
- */
 struct tcpcb *tcp_newtcpcb(struct socket *so)
 {
     register struct tcpcb *tp;
@@ -290,11 +279,6 @@ struct tcpcb *tcp_newtcpcb(struct socket *so)
     return (tp);
 }
 
-/*
- * Drop a TCP connection, reporting
- * the specified error.  If connection is synchronized,
- * then send a RST to peer.
- */
 struct tcpcb *tcp_drop(struct tcpcb *tp, int err)
 {
     DEBUG_CALL("tcp_drop");
@@ -308,12 +292,6 @@ struct tcpcb *tcp_drop(struct tcpcb *tp, int err)
     return (tcp_close(tp));
 }
 
-/*
- * Close a TCP control block:
- *	discard all space held by the tcp
- *	discard internet protocol block
- *	wake up any sleepers
- */
 struct tcpcb *tcp_close(struct tcpcb *tp)
 {
     register struct tcpiphdr *t;
@@ -329,7 +307,7 @@ struct tcpcb *tcp_close(struct tcpcb *tp)
     while (!tcpfrag_list_end(t, tp)) {
         t = tcpiphdr_next(t);
         m = tcpiphdr_prev(t)->ti_mbuf;
-        remque(tcpiphdr2qlink(tcpiphdr_prev(t)));
+        slirp_remque(tcpiphdr2qlink(tcpiphdr_prev(t)));
         m_free(m);
     }
     g_free(tp);
@@ -337,10 +315,8 @@ struct tcpcb *tcp_close(struct tcpcb *tp)
     /* clobber input socket cache if we're closing the cached connection */
     if (so == slirp->tcp_last_so)
         slirp->tcp_last_so = &slirp->tcb;
-    so->slirp->cb->unregister_poll_fd(so->s, so->slirp->opaque);
+    slirp_unregister_poll_socket(so);
     closesocket(so->s);
-    sbfree(&so->so_rcv);
-    sbfree(&so->so_snd);
     sofree(so);
     return ((struct tcpcb *)0);
 }
@@ -378,19 +354,33 @@ void tcp_sockclosed(struct tcpcb *tp)
 
     case TCPS_SYN_RECEIVED:
     case TCPS_ESTABLISHED:
+        /* Guest closed, start probing peer for keepalive */
         tp->t_state = TCPS_FIN_WAIT_1;
+        tp->t_timer[TCPT_KEEP] = TCPTV_KEEPINTVL;
         break;
 
     case TCPS_CLOSE_WAIT:
         tp->t_state = TCPS_LAST_ACK;
+        break;
+    case TCPS_FIN_WAIT_1:
+    case TCPS_CLOSING:
+    case TCPS_LAST_ACK:
+    case TCPS_FIN_WAIT_2:
+    case TCPS_TIME_WAIT:
+        /*
+         * If we can't receive any more
+         * data, then closing user can proceed.
+         * Starting the timer is contrary to the
+         * specification, but if we don't get a FIN
+         * we'll hang forever.
+         */
+        tp->t_timer[TCPT_2MSL] = TCP_LINGERTIME;
         break;
     }
     tcp_output(tp);
 }
 
 /*
- * Connect to a host on the Internet
- * Called by tcp_input
  * Only do a connect, the tcp fields will be set in tcp_input
  * return 0 if there's a result of the connect,
  * else return -1 means we're still connecting
@@ -405,28 +395,30 @@ int tcp_fconnect(struct socket *so, unsigned short af)
     DEBUG_CALL("tcp_fconnect");
     DEBUG_ARG("so = %p", so);
 
-    ret = so->s = slirp_socket(af, SOCK_STREAM, 0);
-    if (ret >= 0) {
+    so->s = slirp_socket(af, SOCK_STREAM, 0);
+    ret = have_valid_socket(so->s) ? 0 : -1;
+    if (ret == 0) {
         ret = slirp_bind_outbound(so, af);
         if (ret < 0) {
             // bind failed - close socket
             closesocket(so->s);
-            so->s = -1;
+            so->s = SLIRP_INVALID_SOCKET;
             return (ret);
         }
     }
 
     if (ret >= 0) {
-        int opt, s = so->s;
+        int opt;
+        slirp_os_socket s = so->s;
         struct sockaddr_storage addr;
 
         slirp_set_nonblock(s);
-        so->slirp->cb->register_poll_fd(s, so->slirp->opaque);
+        slirp_register_poll_socket(so);
         slirp_socket_set_fast_reuse(s);
         opt = 1;
-        setsockopt(s, SOL_SOCKET, SO_OOBINLINE, &opt, sizeof(opt));
+        setsockopt(s, SOL_SOCKET, SO_OOBINLINE, (const void *) &opt, sizeof(opt));
         opt = 1;
-        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const void *) &opt, sizeof(opt));
 
         addr = so->fhost.ss;
         DEBUG_CALL(" connect()ing");
@@ -448,8 +440,6 @@ int tcp_fconnect(struct socket *so, unsigned short af)
 }
 
 /*
- * Accept the socket and connect to the local-host
- *
  * We have a problem. The correct thing to do would be
  * to first connect to the local-host, and only if the
  * connection is accepted, then do an accept() here.
@@ -464,16 +454,27 @@ void tcp_connect(struct socket *inso)
     Slirp *slirp = inso->slirp;
     struct socket *so;
     struct sockaddr_storage addr;
-    socklen_t addrlen = sizeof(struct sockaddr_storage);
+    socklen_t addrlen;
     struct tcpcb *tp;
-    int s, opt, ret;
+    slirp_os_socket s;
+    int opt, ret;
     /* AF_INET6 addresses are bigger than AF_INET, so this is big enough. */
     char addrstr[INET6_ADDRSTRLEN];
     char portstr[6];
 
     DEBUG_CALL("tcp_connect");
     DEBUG_ARG("inso = %p", inso);
-    ret = getnameinfo((const struct sockaddr *) &inso->lhost.ss, sizeof(inso->lhost.ss), addrstr, sizeof(addrstr), portstr, sizeof(portstr), NI_NUMERICHOST|NI_NUMERICSERV);
+    switch (inso->lhost.ss.ss_family) {
+    case AF_INET:
+        addrlen = sizeof(struct sockaddr_in);
+        break;
+    case AF_INET6:
+        addrlen = sizeof(struct sockaddr_in6);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    ret = getnameinfo((const struct sockaddr *) &inso->lhost.ss, addrlen, addrstr, sizeof(addrstr), portstr, sizeof(portstr), NI_NUMERICHOST|NI_NUMERICSERV);
     g_assert(ret == 0);
     DEBUG_ARG("ip = [%s]:%s", addrstr, portstr);
     DEBUG_ARG("so_state = 0x%x", inso->so_state);
@@ -494,9 +495,10 @@ void tcp_connect(struct socket *inso)
              * us again until the guest address is available.
              */
             DEBUG_MISC(" guest address not available yet");
+            addrlen = sizeof(addr);
             s = accept(inso->s, (struct sockaddr *)&addr, &addrlen);
-            if (s >= 0) {
-                close(s);
+            if (have_valid_socket(s)) {
+                closesocket(s);
             }
             return;
         }
@@ -510,7 +512,7 @@ void tcp_connect(struct socket *inso)
         /* FACCEPTONCE already have a tcpcb */
         so = inso;
     } else {
-        so = socreate(slirp);
+        so = socreate(slirp, IPPROTO_TCP);
         tcp_attach(so);
         so->lhost = inso->lhost;
         so->so_ffamily = inso->so_ffamily;
@@ -518,32 +520,37 @@ void tcp_connect(struct socket *inso)
 
     tcp_mss(sototcpcb(so), 0);
 
+    addrlen = sizeof(addr);
     s = accept(inso->s, (struct sockaddr *)&addr, &addrlen);
-    if (s < 0) {
+    if (not_valid_socket(s)) {
         tcp_close(sototcpcb(so)); /* This will sofree() as well */
         return;
     }
-    slirp_set_nonblock(s);
-    so->slirp->cb->register_poll_fd(s, so->slirp->opaque);
-    slirp_socket_set_fast_reuse(s);
-    opt = 1;
-    setsockopt(s, SOL_SOCKET, SO_OOBINLINE, &opt, sizeof(int));
-    slirp_socket_set_nodelay(s);
-
-    so->fhost.ss = addr;
-    sotranslate_accept(so);
 
     /* Close the accept() socket, set right state */
     if (inso->so_state & SS_FACCEPTONCE) {
         /* If we only accept once, close the accept() socket */
-        so->slirp->cb->unregister_poll_fd(so->s, so->slirp->opaque);
+        slirp_unregister_poll_socket(so);
         closesocket(so->s);
 
         /* Don't select it yet, even though we have an FD */
         /* if it's not FACCEPTONCE, it's already NOFDREF */
         so->so_state = SS_NOFDREF;
+
+        /* We can now replace the socket in so */
     }
+
     so->s = s;
+    slirp_set_nonblock(s);
+    slirp_register_poll_socket(so);
+    slirp_socket_set_fast_reuse(s);
+    opt = 1;
+    setsockopt(s, SOL_SOCKET, SO_OOBINLINE, (const void *) &opt, sizeof(int));
+    slirp_socket_set_nodelay(s);
+
+    so->fhost.ss = addr;
+    sotranslate_accept(so);
+
     so->so_state |= SS_INCOMING;
 
     so->so_iptos = tcp_tos(so);
@@ -559,13 +566,10 @@ void tcp_connect(struct socket *inso)
     tcp_output(tp);
 }
 
-/*
- * Attach a TCPCB to a socket.
- */
 void tcp_attach(struct socket *so)
 {
     so->so_tcpcb = tcp_newtcpcb(so);
-    insque(so, &so->slirp->tcb);
+    slirp_insque(so, &so->slirp->tcb);
 }
 
 /*
@@ -586,9 +590,6 @@ static const struct tos_t tcptos[] = {
     { 0, 0, 0, 0 }
 };
 
-/*
- * Return TOS according to the above table
- */
 uint8_t tcp_tos(struct socket *so)
 {
     int i = 0;
@@ -606,11 +607,6 @@ uint8_t tcp_tos(struct socket *so)
 }
 
 /*
- * Emulate programs that try and connect to us
- * This includes ftp (the data connection is
- * initiated by the server) and IRC (DCC CHAT and
- * DCC SEND) for now
- *
  * NOTE: It's possible to crash SLiRP by sending it
  * unstandard strings to emulate... if this is a problem,
  * more checks are needed here
@@ -696,6 +692,8 @@ int tcp_emu(struct socket *so, struct mbuf *m)
         m_inc(m, m->m_len + 1);
         *(m->m_data + m->m_len) = 0; /* NUL terminate for strstr */
         if ((bptr = (char *)strstr(m->m_data, "ORT")) != NULL) {
+            struct socket * control_so = so;
+
             /*
              * Need to emulate the PORT command
              */
@@ -716,7 +714,19 @@ int tcp_emu(struct socket *so, struct mbuf *m)
             n5 = (n6 >> 8) & 0xff;
             n6 &= 0xff;
 
-            laddr = ntohl(so->so_faddr.s_addr);
+            if (so->so_faddr.s_addr != slirp->vhost_addr.s_addr) {
+                laddr = ntohl(so->so_faddr.s_addr);
+            } else {
+                /* local side address of control conn */
+                struct sockaddr_in addr;
+                socklen_t addrlen = sizeof(struct sockaddr_in);
+                if (getsockname(control_so->s, (struct sockaddr *) &addr, &addrlen) == 0) {
+                    laddr = ntohl(addr.sin_addr.s_addr);
+                } else {
+                    /* fall back */
+                    laddr = ntohl(slirp->vhost_addr.s_addr);
+                }
+            }
 
             n1 = ((laddr >> 24) & 0xff);
             n2 = ((laddr >> 16) & 0xff);
@@ -834,6 +844,7 @@ int tcp_emu(struct socket *so, struct mbuf *m)
         return 1;
 
     case EMU_REALAUDIO:
+    {
         /*
          * RealAudio emulation - JP. We must try to parse the incoming
          * data and try to find the two characters that contain the
@@ -870,10 +881,11 @@ int tcp_emu(struct socket *so, struct mbuf *m)
          * us where we're going.
          */
 
+        int ra = 0;
+
         bptr = m->m_data;
         while (bptr < m->m_data + m->m_len) {
             uint16_t p;
-            static int ra = 0;
             char ra_tbl[4];
 
             ra_tbl[0] = 0x50;
@@ -963,6 +975,7 @@ int tcp_emu(struct socket *so, struct mbuf *m)
             ra++;
         }
         return 1;
+    }
 
     default:
         /* Ooops, not emulated, won't call tcp_emu again */
@@ -986,22 +999,20 @@ int tcp_ctl(struct socket *so)
     DEBUG_ARG("so = %p", so);
 
     /* TODO: IPv6 */
-    if (so->so_faddr.s_addr != slirp->vhost_addr.s_addr) {
-        /* Check if it's pty_exec */
-        for (ex_ptr = slirp->guestfwd_list; ex_ptr; ex_ptr = ex_ptr->ex_next) {
-            if (ex_ptr->ex_fport == so->so_fport &&
-                so->so_faddr.s_addr == ex_ptr->ex_addr.s_addr) {
-                if (ex_ptr->write_cb) {
-                    so->s = -1;
-                    so->guestfwd = ex_ptr;
-                    return 1;
-                }
-                DEBUG_MISC(" executing %s", ex_ptr->ex_exec);
-                if (ex_ptr->ex_unix)
-                    return open_unix(so, ex_ptr->ex_unix);
-                else
-                    return fork_exec(so, ex_ptr->ex_exec);
+    /* Check if it's pty_exec */
+    for (ex_ptr = slirp->guestfwd_list; ex_ptr; ex_ptr = ex_ptr->ex_next) {
+        if (ex_ptr->ex_fport == so->so_fport &&
+            so->so_faddr.s_addr == ex_ptr->ex_addr.s_addr) {
+            if (ex_ptr->write_cb) {
+                so->s = SLIRP_INVALID_SOCKET;
+                so->guestfwd = ex_ptr;
+                return 1;
             }
+            DEBUG_MISC(" executing %s", ex_ptr->ex_exec);
+            if (ex_ptr->ex_unix)
+                return open_unix(so, ex_ptr->ex_unix);
+            else
+                return fork_exec(so, ex_ptr->ex_exec);
         }
     }
     sb->sb_cc = slirp_fmt(sb->sb_wptr, sb->sb_datalen - (sb->sb_wptr - sb->sb_data),

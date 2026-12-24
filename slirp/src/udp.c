@@ -56,7 +56,7 @@ void udp_cleanup(Slirp *slirp)
 
     for (so = slirp->udb.so_next; so != &slirp->udb; so = so_next) {
         so_next = so->so_next;
-        udp_detach(slirp->udb.so_next);
+        udp_detach(so);
     }
 }
 
@@ -89,7 +89,7 @@ void udp_input(register struct mbuf *m, int iphlen)
      * with options still present.
      */
     if (iphlen > sizeof(struct ip)) {
-        ip_stripoptions(m, (struct mbuf *)0);
+        ip_stripoptions(m);
         iphlen = sizeof(struct ip);
     }
 
@@ -177,9 +177,9 @@ void udp_input(register struct mbuf *m, int iphlen)
          * If there's no socket for this packet,
          * create one
          */
-        so = socreate(slirp);
-        if (udp_attach(so, AF_INET) == -1) {
-            DEBUG_MISC(" udp_attach errno = %d-%s", errno, strerror(errno));
+        so = socreate(slirp, IPPROTO_UDP);
+        if (not_valid_socket(udp_attach(so, AF_INET))) {
+            DEBUG_MISC(" udp_attach errno = %d-%s", errno, g_strerror(errno));
             sofree(so);
             goto bad;
         }
@@ -220,7 +220,7 @@ void udp_input(register struct mbuf *m, int iphlen)
         icmp_send_error(m, ICMP_TIMXCEED, ICMP_TIMXCEED_INTRANS, 0, NULL);
         goto bad;
     }
-    setsockopt(so->s, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+    setsockopt(so->s, IPPROTO_IP, IP_TTL, (const void *) &ttl, sizeof(ttl));
 
     /*
      * Now we sendto() the packet.
@@ -229,8 +229,8 @@ void udp_input(register struct mbuf *m, int iphlen)
         m->m_len += iphlen;
         m->m_data -= iphlen;
         *ip = save_ip;
-        DEBUG_MISC("udp tx errno = %d-%s", errno, strerror(errno));
-        icmp_send_error(m, ICMP_UNREACH, ICMP_UNREACH_NET, 0, strerror(errno));
+        DEBUG_MISC("udp tx errno = %d-%s", errno, g_strerror(errno));
+        icmp_send_error(m, ICMP_UNREACH, ICMP_UNREACH_NET, 0, g_strerror(errno));
         goto bad;
     }
 
@@ -247,10 +247,12 @@ bad:
     m_free(m);
 }
 
-int udp_output(struct socket *so, struct mbuf *m, struct sockaddr_in *saddr,
-               struct sockaddr_in *daddr, int iptos)
+int udp_output(struct socket *so, struct mbuf *m, const struct sockaddr_in *saddr,
+               const struct sockaddr_in *daddr, int iptos)
 {
     Slirp *slirp = m->slirp;
+    char addr[INET_ADDRSTRLEN];
+
     M_DUP_DEBUG(slirp, m, 0, sizeof(struct udpiphdr));
 
     register struct udpiphdr *ui;
@@ -259,8 +261,10 @@ int udp_output(struct socket *so, struct mbuf *m, struct sockaddr_in *saddr,
     DEBUG_CALL("udp_output");
     DEBUG_ARG("so = %p", so);
     DEBUG_ARG("m = %p", m);
-    DEBUG_ARG("saddr = %s", inet_ntoa(saddr->sin_addr));
-    DEBUG_ARG("daddr = %s", inet_ntoa(daddr->sin_addr));
+    DEBUG_ARG("saddr = %s", inet_ntop(AF_INET, &saddr->sin_addr, addr, sizeof(addr)));
+    DEBUG_ARG("daddr = %s", inet_ntop(AF_INET, &daddr->sin_addr, addr, sizeof(addr)));
+    DEBUG_ARG("s_inport = %d", ntohs(saddr->sin_port));
+    DEBUG_ARG("d_inport = %d", ntohs(daddr->sin_port));
 
     /*
      * Adjust for header
@@ -301,15 +305,15 @@ int udp_output(struct socket *so, struct mbuf *m, struct sockaddr_in *saddr,
     return (error);
 }
 
-int udp_attach(struct socket *so, unsigned short af)
+slirp_os_socket udp_attach(struct socket *so, unsigned short af)
 {
     so->s = slirp_socket(af, SOCK_DGRAM, 0);
-    if (so->s != -1) {
+    if (have_valid_socket(so->s)) {
         if (slirp_bind_outbound(so, af) != 0) {
             // bind failed - close socket
             closesocket(so->s);
-            so->s = -1;
-            return -1;
+            so->s = SLIRP_INVALID_SOCKET;
+            return SLIRP_INVALID_SOCKET;
         }
 
 #ifdef __linux__
@@ -329,15 +333,16 @@ int udp_attach(struct socket *so, unsigned short af)
 #endif
 
         so->so_expire = curtime + SO_EXPIRE;
-        insque(so, &so->slirp->udb);
+        slirp_insque(so, &so->slirp->udb);
+        slirp_set_nonblock(so->s);
+        slirp_register_poll_socket(so);
     }
-    so->slirp->cb->register_poll_fd(so->s, so->slirp->opaque);
     return (so->s);
 }
 
 void udp_detach(struct socket *so)
 {
-    so->slirp->cb->unregister_poll_fd(so->s, so->slirp->opaque);
+    slirp_unregister_poll_socket(so);
     closesocket(so->s);
     sofree(so);
 }
@@ -371,9 +376,9 @@ struct socket *udpx_listen(Slirp *slirp,
     socklen_t addrlen;
     int save_errno;
 
-    so = socreate(slirp);
+    so = socreate(slirp, IPPROTO_UDP);
     so->s = slirp_socket(haddr->sa_family, SOCK_DGRAM, 0);
-    if (so->s < 0) {
+    if (not_valid_socket(so->s)) {
         save_errno = errno;
         sofree(so);
         errno = save_errno;
@@ -382,7 +387,7 @@ struct socket *udpx_listen(Slirp *slirp,
     if (haddr->sa_family == AF_INET6)
         slirp_socket_set_v6only(so->s, (flags & SS_HOSTFWD_V6ONLY) != 0);
     so->so_expire = curtime + SO_EXPIRE;
-    insque(so, &slirp->udb);
+    slirp_insque(so, &slirp->udb);
 
     if (bind(so->s, haddr, haddrlen) < 0) {
         save_errno = errno;
@@ -402,6 +407,8 @@ struct socket *udpx_listen(Slirp *slirp,
         so->so_expire = 0;
     so->so_state &= SS_PERSISTENT_MASK;
     so->so_state |= SS_ISFCONNECTED | flags;
+    slirp_set_nonblock(so->s);
+    slirp_register_poll_socket(so);
 
     return so;
 }

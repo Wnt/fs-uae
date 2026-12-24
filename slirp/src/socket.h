@@ -6,6 +6,12 @@
 #ifndef SLIRP_SOCKET_H
 #define SLIRP_SOCKET_H
 
+#include <string.h>
+
+#ifndef _WIN32
+#include <sys/un.h>
+#endif
+
 #include "misc.h"
 #include "sbuf.h"
 
@@ -33,7 +39,9 @@ union slirp_sockaddr {
 struct socket {
     struct socket *so_next, *so_prev; /* For a linked list of sockets */
 
-    int s; /* The actual socket */
+    slirp_os_socket s;     /* The actual socket */
+    slirp_os_socket s_aux; /* An auxiliary socket for miscellaneous use. Currently used to
+                            * reserve OS ports in UNIX-to-inet translation. */
     struct gfwd_list *guestfwd;
 
     int pollfds_idx; /* GPollFD GArray index */
@@ -64,7 +72,8 @@ struct socket {
     uint8_t so_iptos; /* Type of service */
     uint8_t so_emu; /* Is the socket emulated? */
 
-    uint8_t so_type; /* Type of socket, UDP or TCP */
+    uint8_t so_type; /* Protocol of the socket. May be 0 if loading old
+                      * states. */
     int32_t so_state; /* internal state flags SS_*, below */
 
     struct tcpcb *so_tcpcb; /* pointer to TCP protocol control block */
@@ -108,6 +117,7 @@ struct socket {
     0x2000 /* Connection was initiated by a host on the internet */
 #define SS_HOSTFWD_V6ONLY 0x4000 /* Only bind on v6 addresses */
 
+/* Check that two addresses are equal */
 static inline int sockaddr_equal(const struct sockaddr_storage *a,
                                  const struct sockaddr_storage *b)
 {
@@ -128,6 +138,13 @@ static inline int sockaddr_equal(const struct sockaddr_storage *a,
         return (in6_equal(&a6->sin6_addr, &b6->sin6_addr) &&
                 a6->sin6_port == b6->sin6_port);
     }
+#ifndef _WIN32
+    case AF_UNIX: {
+        const struct sockaddr_un *aun = (const struct sockaddr_un *)a;
+        const struct sockaddr_un *bun = (const struct sockaddr_un *)b;
+        return strncmp(aun->sun_path, bun->sun_path, sizeof(aun->sun_path)) == 0;
+    }
+#endif
     default:
         g_assert_not_reached();
     }
@@ -135,6 +152,7 @@ static inline int sockaddr_equal(const struct sockaddr_storage *a,
     return 0;
 }
 
+/* Get the size of an address */
 static inline socklen_t sockaddr_size(const struct sockaddr_storage *a)
 {
     switch (a->ss_family) {
@@ -142,11 +160,16 @@ static inline socklen_t sockaddr_size(const struct sockaddr_storage *a)
         return sizeof(struct sockaddr_in);
     case AF_INET6:
         return sizeof(struct sockaddr_in6);
+#ifndef _WIN32
+    case AF_UNIX:
+        return sizeof(struct sockaddr_un);
+#endif
     default:
         g_assert_not_reached();
     }
 }
 
+/* Copy an address */
 static inline void sockaddr_copy(struct sockaddr *dst, socklen_t dstlen, const struct sockaddr *src, socklen_t srclen)
 {
     socklen_t len = sockaddr_size((const struct sockaddr_storage *) src);
@@ -155,32 +178,60 @@ static inline void sockaddr_copy(struct sockaddr *dst, socklen_t dstlen, const s
     memcpy(dst, src, len);
 }
 
-struct socket *solookup(struct socket **, struct socket *,
-                        struct sockaddr_storage *, struct sockaddr_storage *);
-struct socket *socreate(Slirp *);
+/* Find the socket corresponding to lhost & fhost, trying last as a guess */
+struct socket *solookup(struct socket **last, struct socket *head,
+                        const struct sockaddr_storage *lhost,
+                        const struct sockaddr_storage *fhost);
+/* Create a new socket */
+struct socket *socreate(Slirp *, int);
+/* Release a socket */
 void sofree(struct socket *);
+/* Receive the available data from the Internet socket and queue it on the sb */
 int soread(struct socket *);
+/* Receive the available OOB data from the Internet socket and try to send it immediately */
 int sorecvoob(struct socket *);
+/* Send OOB data to the Internet socket */
 int sosendoob(struct socket *);
+/* Send data to the Internet socket */
 int sowrite(struct socket *);
+/* Receive the available data from the Internet UDP socket, and send it to the guest */
 void sorecvfrom(struct socket *);
+/* Send data to the Internet UDP socket */
 int sosendto(struct socket *, struct mbuf *);
-struct socket *tcp_listen(Slirp *, uint32_t, unsigned, uint32_t, unsigned, int);
+/* Listen for incoming TCPv4 connections on this haddr+hport */
+struct socket *tcp_listen(Slirp *, uint32_t haddr, unsigned hport, uint32_t laddr, unsigned lport, int flags);
+/*
+ * Listen for incoming TCP connections on this haddr
+ * On failure errno contains the reason.
+ */
 struct socket *tcpx_listen(Slirp *slirp,
                            const struct sockaddr *haddr, socklen_t haddrlen,
                            const struct sockaddr *laddr, socklen_t laddrlen,
                            int flags);
+/* Note that the socket is connecting */
 void soisfconnecting(register struct socket *);
+/* Note that the socket is connected */
 void soisfconnected(register struct socket *);
+/*
+ * Set write drain mode
+ * Set CANTSENDMORE once all data has been write()n
+ */
 void sofwdrain(struct socket *);
 struct iovec; /* For win32 */
+/* Prepare iov for storing into the sb */
 size_t sopreprbuf(struct socket *so, struct iovec *iov, int *np);
+/* Get data from the buffer and queue it on the sb */
 int soreadbuf(struct socket *so, const char *buf, int size);
 
+/* Translate addr into host addr when it is a virtual address, before sending to the Internet */
 int sotranslate_out(struct socket *, struct sockaddr_storage *);
+/* Translate addr into virtual address when it is host, before sending to the guest */
 void sotranslate_in(struct socket *, struct sockaddr_storage *);
+/* Translate connections from localhost to the real hostname */
 void sotranslate_accept(struct socket *);
+/* Drop num bytes from the reading end of the socket */
 void sodrop(struct socket *, int num);
+/* Forwarding a connection to the guest, try to find the guest address to use, fill lhost with it */
 int soassign_guest_addr_if_needed(struct socket *so);
 
 #endif /* SLIRP_SOCKET_H */

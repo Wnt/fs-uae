@@ -7,16 +7,10 @@
 
 static void ifs_insque(struct mbuf *ifm, struct mbuf *ifmhead)
 {
-    ifm->ifs_next = ifmhead->ifs_next;
-    ifmhead->ifs_next = ifm;
-    ifm->ifs_prev = ifmhead;
-    ifm->ifs_next->ifs_prev = ifm;
-}
-
-static void ifs_remque(struct mbuf *ifm)
-{
-    ifm->ifs_prev->ifs_next = ifm->ifs_next;
-    ifm->ifs_next->ifs_prev = ifm->ifs_prev;
+    ifm->m_nextpkt = ifmhead->m_nextpkt;
+    ifmhead->m_nextpkt = ifm;
+    ifm->m_prevpkt = ifmhead;
+    ifm->m_nextpkt->m_prevpkt = ifm;
 }
 
 void if_init(Slirp *slirp)
@@ -56,7 +50,7 @@ void if_output(struct socket *so, struct mbuf *ifm)
      * XXX Shouldn't need this, gotta change dtom() etc.
      */
     if (ifm->m_flags & M_USEDLIST) {
-        remque(ifm);
+        slirp_remque(ifm);
         ifm->m_flags &= ~M_USEDLIST;
     }
 
@@ -70,11 +64,12 @@ void if_output(struct socket *so, struct mbuf *ifm)
      */
     if (so) {
         for (ifq = (struct mbuf *)slirp->if_batchq.qh_rlink;
-             (struct quehead *)ifq != &slirp->if_batchq; ifq = ifq->ifq_prev) {
-            if (so == ifq->ifq_so) {
+             (struct slirp_quehead *)ifq != &slirp->if_batchq;
+	     ifq = ifq->m_prev) {
+            if (so == ifq->m_so) {
                 /* A match! */
-                ifm->ifq_so = so;
-                ifs_insque(ifm, ifq->ifs_prev);
+                ifm->m_so = so;
+                ifs_insque(ifm, ifq->m_prevpkt);
                 goto diddit;
             }
         }
@@ -88,9 +83,9 @@ void if_output(struct socket *so, struct mbuf *ifm)
          * Check if this packet is a part of the last
          * packet's session
          */
-        if (ifq->ifq_so == so) {
-            ifm->ifq_so = so;
-            ifs_insque(ifm, ifq->ifs_prev);
+        if (ifq->m_so == so) {
+            ifm->m_so = so;
+            ifs_insque(ifm, ifq->m_prevpkt);
             goto diddit;
         }
     } else {
@@ -98,9 +93,9 @@ void if_output(struct socket *so, struct mbuf *ifm)
     }
 
     /* Create a new doubly linked list for this session */
-    ifm->ifq_so = so;
+    ifm->m_so = so;
     ifs_init(ifm);
-    insque(ifm, ifq);
+    slirp_insque(ifm, ifq);
 
 diddit:
     if (so) {
@@ -116,11 +111,14 @@ diddit:
          */
         if (on_fastq &&
             ((so->so_nqueued >= 6) && (so->so_nqueued - so->so_queued) >= 3)) {
+            struct mbuf *head = ifm;
+            while (head->m_prevpkt != head && head->m_prevpkt != ifm)
+                head = head->m_prevpkt;
             /* Remove from current queue... */
-            remque(ifm->ifs_next);
+            slirp_remque(head);
 
             /* ...And insert in the new.  That'll teach ya! */
-            insque(ifm->ifs_next, &slirp->if_batchq);
+            slirp_insque(head, &slirp->if_batchq);
         }
     }
 
@@ -130,15 +128,6 @@ diddit:
     if_start(ifm->slirp);
 }
 
-/*
- * Send one packet from each session.
- * If there are packets on the fastq, they are sent FIFO, before
- * everything else.  Then we choose the first packet from each
- * batchq session (socket) and send it.
- * For example, if there are 3 ftp sessions fighting for bandwidth,
- * one packet will be sent from the first session, then one packet
- * from the second session, then one packet from the third.
- */
 void if_start(Slirp *slirp)
 {
     uint64_t now = slirp->cb->clock_get_ns(slirp->opaque);
@@ -170,13 +159,13 @@ void if_start(Slirp *slirp)
     while (ifm_next) {
         ifm = ifm_next;
 
-        ifm_next = ifm->ifq_next;
-        if ((struct quehead *)ifm_next == &slirp->if_fastq) {
+        ifm_next = ifm->m_next;
+        if ((struct slirp_quehead *)ifm_next == &slirp->if_fastq) {
             /* No more packets in fastq, switch to batchq */
             ifm_next = batch_head;
             from_batchq = true;
         }
-        if ((struct quehead *)ifm_next == &slirp->if_batchq) {
+        if ((struct slirp_quehead *)ifm_next == &slirp->if_batchq) {
             /* end of batchq */
             ifm_next = NULL;
         }
@@ -188,14 +177,14 @@ void if_start(Slirp *slirp)
         }
 
         /* Remove it from the queue */
-        ifqt = ifm->ifq_prev;
-        remque(ifm);
+        ifqt = ifm->m_prev;
+        slirp_remque(ifm);
 
         /* If there are more packets for this session, re-queue them */
-        if (ifm->ifs_next != ifm) {
-            struct mbuf *next = ifm->ifs_next;
+        if (ifm->m_nextpkt != ifm) {
+            struct mbuf *next = ifm->m_nextpkt;
 
-            insque(next, ifqt);
+            slirp_insque(next, ifqt);
             ifs_remque(ifm);
             if (!from_batchq) {
                 ifm_next = next;
@@ -203,9 +192,9 @@ void if_start(Slirp *slirp)
         }
 
         /* Update so_queued */
-        if (ifm->ifq_so && --ifm->ifq_so->so_queued == 0) {
+        if (ifm->m_so && --ifm->m_so->so_queued == 0) {
             /* If there's no more queued, reset nqueued */
-            ifm->ifq_so->so_nqueued = 0;
+            ifm->m_so->so_nqueued = 0;
         }
 
         m_free(ifm);
