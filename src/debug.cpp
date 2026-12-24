@@ -91,8 +91,23 @@ void deactivate_debugger (void)
 	processname = NULL;
 }
 
+/* The built-in debugger reads and writes host files and has no console on a
+ * headless run, so nothing in the emulator may enter it. Set
+ * FSUAE_ENABLE_DEBUGGER=1 in the environment for development work. */
+static bool debugger_permitted (void)
+{
+	static int permitted = -1;
+	if (permitted < 0) {
+		const char *e = getenv ("FSUAE_ENABLE_DEBUGGER");
+		permitted = e && !strcmp (e, "1");
+	}
+	return permitted != 0;
+}
+
 void activate_debugger (void)
 {
+	if (!debugger_permitted ())
+		return;
 	do_skip = 0;
 	if (debugger_active)
 		return;
@@ -5847,6 +5862,11 @@ int mmu_init(int mode, uaecptr parm, uaecptr parm2)
 void debug_parser (const TCHAR *cmd, TCHAR *out, uae_u32 outsize)
 {
 	TCHAR empty[2] = { 0 };
+	if (!debugger_permitted ()) {
+		if (out != NULL && outsize > 0)
+			out[0] = 0;
+		return;
+	}
 	TCHAR *input = my_strdup (cmd);
 	if (out == NULL && outsize == 0) {
 		setconsolemode (empty, 1);

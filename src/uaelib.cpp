@@ -360,8 +360,24 @@ static int native_dos_op (uae_u32 mode, uae_u32 p1, uae_u32 p2, uae_u32 p3)
 	return 0;
 }
 
+/* The guest may ask for the emulator version. Every other uaelib function
+ * reads or changes the state of the emulator itself (configuration, media,
+ * debugger, native code) and belongs to the operator, not to the guest. */
+static bool uaelib_guest_allowed(uae_u32 func)
+{
+	return func == 0;
+}
+
 static uae_u32 uaelib_demux_common(uae_u32 ARG0, uae_u32 ARG1, uae_u32 ARG2, uae_u32 ARG3, uae_u32 ARG4, uae_u32 ARG5)
 {
+	if (!uaelib_guest_allowed(ARG0)) {
+		static int refused;
+		if (refused < 10) {
+			refused++;
+			write_log(_T("uaelib: function %d is not available to the guest\n"), ARG0);
+		}
+		return 0;
+	}
 	switch (ARG0) {
 		case 0: return emulib_GetVersion();
 		case 1: return emulib_GetUaeConfig(ARG1);
@@ -441,10 +457,6 @@ static uae_u32 REGPARAM2 uaelib_demux2 (TrapContext *context)
 #define ARG4 (get_long (m68k_areg (regs, 7) + 20))
 #define ARG5 (get_long (m68k_areg (regs, 7) + 24))
 
-#ifdef PICASSO96
-	if (ARG0 >= 16 && ARG0 <= 39)
-		return picasso_demux(ARG0, context);
-#endif
 	return uaelib_demux_common(ARG0, ARG1, ARG2, ARG3, ARG4, ARG5);
 }
 

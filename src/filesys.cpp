@@ -6544,6 +6544,8 @@ static uae_u32 REGPARAM2 exter_int_helper (TrapContext *context)
 		{
 			Unit *unit = find_unit (m68k_areg (regs, 5));
 			uaecptr msg = m68k_areg (regs, 4);
+			if (!unit)
+				return 0;
 			unit->cmds_complete = unit->cmds_acked;
 			while (comm_pipe_has_data (unit->ui.back_pipe)) {
 				uaecptr locks, lockend;
@@ -7335,6 +7337,8 @@ static uae_u32 REGPARAM2 filesys_dev_bootfilesys (TrapContext *context)
 	uae_u32 dostype, dostype2;
 	int no = m68k_dreg (regs, 6) & 0x7fffffff;
 	int unit_no = no & 65535;
+	if (unit_no >= MAX_FILESYSTEM_UNITS)
+		return 0;
 	UnitInfo *uip = &mountinfo.ui[unit_no];
 	int iscd = (m68k_dreg (regs, 6) & 0x80000000) != 0 || uip->unit_type == UNIT_CDFS;
 	int type;
@@ -7474,6 +7478,8 @@ static uae_u32 REGPARAM2 filesys_dev_remember (TrapContext *context)
 	int no = m68k_dreg (regs, 6) & 0x7fffffff;
 	int unit_no = no & 65535;
 	int sub_no = no >> 16;
+	if (unit_no >= MAX_FILESYSTEM_UNITS)
+		return 0;
 	UnitInfo *uip = &mountinfo.ui[unit_no];
 	int iscd = (m68k_dreg (regs, 6) & 0x80000000) != 0 || uip->unit_type == UNIT_CDFS;
 	int i;
@@ -8205,6 +8211,8 @@ static uae_u32 REGPARAM2 filesys_dev_storeinfo (TrapContext *context)
 	int no = m68k_dreg (regs, 6) & 0x7fffffff;
 	int unit_no = no & 65535;
 	int sub_no = no >> 16;
+	if (unit_no >= MAX_FILESYSTEM_UNITS)
+		return -2;
 	int iscd = (m68k_dreg (regs, 6) & 0x80000000) != 0 || uip[unit_no].unit_type == UNIT_CDFS;
 	int type;
 	uaecptr parmpacket = m68k_areg (regs, 0);
@@ -8349,6 +8357,9 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *context)
 		uaecptr dispinfo = m68k_areg (regs, 3);
 		uaecptr vp = m68k_areg (regs, 4);
 		return input_mousehack_status (mode, diminfo, dispinfo, vp, m68k_dreg (regs, 2));
+	} else if (mode >= 10 && mode <= 15) {
+		/* No clipboard sharing with the host. */
+		return 0;
 	} else if (mode == 10) {
 		amiga_clipboard_die ();
 	} else if (mode == 11) {
@@ -8366,14 +8377,13 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *context)
 		input_mousehack_mouseoffset (a2);
 	} else if (mode == 17) {
 		uae_u32 v = 0;
-		if (currprefs.clipboard_sharing) {
-			v |= 1;
-		}
 		if (consolehook_activate ())
 			v |= 2;
 		return v;
 	} else if (mode == 18) {
 		return rtarea_base + RTAREA_HEARTBEAT;
+	} else if ((mode == 101 || mode == 102) && !consolehook_activate ()) {
+		return 0;
 	} else if (mode == 101) {
 		consolehook_ret (m68k_areg (regs, 1), m68k_areg (regs, 2));
 	} else if (mode == 102) {

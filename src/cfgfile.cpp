@@ -5930,9 +5930,7 @@ uae_u32 cfgfile_modify (uae_u32 index, const TCHAR *parms, uae_u32 size, TCHAR *
 
 	for (i = 0; i < argv; i++) {
 		if (i + 2 <= argv) {
-			if (!_tcsicmp (argc[i], _T("dbg"))) {
-				debug_parser (argc[i + 1], out, outsize);
-			} else if (!inputdevice_uaelib (argc[i], argc[i + 1])) {
+			if (!inputdevice_uaelib (argc[i], argc[i + 1])) {
 				if (!cfgfile_parse_uaelib_option (&changed_prefs, argc[i], argc[i + 1], 0)) {
 					if (!cfgfile_parse_option (&changed_prefs, argc[i], argc[i + 1], 0)) {
 						err = 5;

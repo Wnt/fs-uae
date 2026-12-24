@@ -3424,8 +3424,6 @@ static int handle_custom_event (const TCHAR *custom)
 			config_changed = 0;
 		} else if (!_tcsicmp (p, _T("do_config_check"))) {
 			set_config_changed ();
-		} else if (!_tcsnicmp (p, _T("dbg "), 4)) {
-			debug_parser (p + 4, NULL, -1);
 		} else if (!_tcsnicmp (p, _T("kbr "), 4)) {
 			inject_events (p + 4);
 		} else if (!_tcsnicmp (p, _T("evt "), 4)) {

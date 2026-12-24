@@ -83,53 +83,9 @@ NORUN:
 }
 
 /*
-* returns next command to be executed
+* No remote CLI: the host queues nothing for the guest to run.
 */
-static TCHAR *get_cmd (void)
-{
-	struct uae_xcmd *cmd;
-	TCHAR *s;
-
-	if (!first)
-		return NULL;
-	s = first->cmd;
-	cmd = first;
-	first = first->next;
-	if (!first)
-		last = NULL;
-	free (cmd);
-	return s;
-}
-
-/*
-* helper function
-*/
-#define ARG(x) (get_long (m68k_areg (regs, 7) + 4 * (x + 1)))
 static uae_u32 REGPARAM2 uaeexe_server (TrapContext *context)
 {
-	int len;
-	TCHAR *cmd;
-	char *dst, *s;
-
-	if (ARG (0) && !running) {
-		running = 1;
-		write_log (_T("Remote CLI started.\n"));
-	}
-
-	cmd = get_cmd ();
-	if (!cmd)
-		return 0;
-	if (!ARG (0)) {
-		running = 0;
-		return 0;
-	}
-
-	dst = (char*)get_real_address (ARG (0));
-	len = ARG (1);
-	s = ua (cmd);
-	strncpy (dst, s, len);
-	write_log (_T("Sending '%s' to remote cli\n"), cmd);
-	xfree (s);
-	xfree (cmd);
-	return ARG (0);
+	return 0;
 }

@@ -203,7 +203,7 @@ static uae_u32 REGPARAM2 getchipmemsize (TrapContext *context)
 
 static uae_u32 REGPARAM2 uae_puts (TrapContext *context)
 {
-	puts ((char*)get_real_address (m68k_areg (regs, 0)));
+	/* Guest text is not copied to the host console. */
 	return 0;
 }
 
