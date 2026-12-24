@@ -185,7 +185,7 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 	case 0x0a: // WRITE(6)
 		if (sd->device_type == UAEDEV_CD)
 			goto nocmd;
-		data_len = sd->cmd[4] * sd->blocksize;
+		data_len = (sd->cmd[4] ? sd->cmd[4] : 256) * sd->blocksize;
 		scsi_grow_buffer(sd, data_len);
 	break;
 	case 0x2a: // WRITE(10)
@@ -212,6 +212,8 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 			goto nocmd;
 		tmp_len = (sd->cmd[6] << 16) | (sd->cmd[7] << 8) | sd->cmd[8];
 		// max block transfer size, it is usually smaller.
+		if (tmp_len > SCSI_MAX_TRANSFER / (2352 + 96))
+			goto nocmd;
 		tmp_len *= 2352 + 96;
 		scsi_grow_buffer(sd, tmp_len);
 	break;
