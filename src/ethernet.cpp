@@ -59,7 +59,7 @@ static struct netdriverdata slirpd2 =
 
 void slirp_output (const uint8_t *pkt, int pkt_len)
 {
-	if (!slirp_data)
+	if (!slirp_data || pkt_len <= 0)
 		return;
 	uae_sem_wait (&slirp_sem1);
 	slirp_data->gotfunc (slirp_data->userdata, pkt, pkt_len);

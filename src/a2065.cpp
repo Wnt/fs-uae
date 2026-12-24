@@ -216,33 +216,33 @@ static int mungepacket (uae_u8 *packet, int len)
 	ret |= dofakemac (packet);
 	// switch source mac
 	ret |= dofakemac (packet + 6);
-	if (type == 0x0806) { // ARP?
+	if (type == 0x0806 && len >= 14 + 28) { // ARP?
 		if (((data[0] << 8) | data[1]) == 1 && data[4] == 6) { // Ethernet and LEN=6?
 			ret |= dofakemac (data + 8); // sender
 			ret |= dofakemac (data + 8 + 6 + 4); // target
 		}
-	} else if (type == 0x0800) { // IPv4?
+	} else if (type == 0x0800 && len >= 14 + 20) { // IPv4?
 		int proto = data[9];
 		int ihl = data[0] & 15;
 		uae_u8 *ipv4 = data;
+		int left = len - 14 - ihl * 4; // bytes from the UDP header to the end
 
 		data += ihl * 4;
-		if (proto == 17) { // UDP?
+		if (proto == 17 && ihl >= 5 && left >= 8) { // UDP?
 			int udpcrc = 0;
 			int sp = (data[0] << 8) | data[1];
 			int dp = (data[2] << 8) | data[3];
 			int len = (data[4] << 8) | data[5];
-			if (sp == 67 || sp == 68 || dp == 67 || dp == 68)
+			if (left >= 36 + 6 && (sp == 67 || sp == 68 || dp == 67 || dp == 68))
 				udpcrc |= dofakemac (data + 36); // DHCP CHADDR
-			if (udpcrc && (data[6] || data[7])) {
+			if (udpcrc && (data[6] || data[7]) && len >= 8 && len <= left) {
 				// fix UDP checksum
 				int i;
 				uae_u32 sum;
 				data[6] = data[7] = 0;
-				data[len] = 0;
 				sum = 0;
 				for (i = 0; i < ((len + 1) & ~1); i += 2)
-					sum += (data[i] << 8) | data[i + 1];
+					sum += (data[i] << 8) | (i + 1 < len ? data[i + 1] : 0);
 				sum += (ipv4[12] << 8) | ipv4[13];
 				sum += (ipv4[14] << 8) | ipv4[15];
 				sum += (ipv4[16] << 8) | ipv4[17];
@@ -300,6 +300,10 @@ static void gotfunc (void *devv, const uae_u8 *databuf, int len)
 	if (len < 20) { // too short
 		if (log_a2065)
 			write_log (_T("A2065: short frame, %d bytes\n"), len);
+		return;
+	}
+	if (len > MAX_PACKET_SIZE - 4) { // room for the checksum added below
+		write_log (_T("A2065: oversized frame, %d bytes\n"), len);
 		return;
 	}
 
@@ -496,8 +500,15 @@ static void do_transmit (void)
 		} else {
 			tmd1 &= ~TX_OWN;
 			size = 65536 - tmd2;
-			if (size > MAX_PACKET_SIZE)
-				size = MAX_PACKET_SIZE;
+			// the frame as a whole, not each buffer of a chain, must fit
+			if (size > MAX_PACKET_SIZE - outsize) {
+				tmd3 |= TX_BUFF | TX_UFLO;
+				tmd1 |= TX_ERR;
+				csr[0] &= ~CSR0_TXON;
+				write_log (_T("A2065: TRANSMIT FRAME TOO LONG\n"));
+				err = 1;
+				size = 0;
+			}
 			for (i = 0; i < size; i++)
 				transmitbuffer[outsize++] = boardram[((addr + i) ^ 0) & RAM_MASK];
 			tdr_offset++;
@@ -585,8 +596,11 @@ void rethink_a2065 (void)
 static void chip_init (void)
 {
 	uae_u32 iaddr = ((csr[2] & 0xff) << 16) | csr[1];
-	uae_u8 *p = boardram + (iaddr & RAM_MASK);
+	uae_u8 initblock[24];
+	uae_u8 *p = initblock;
 
+	for (int i = 0; i < 24; i++)
+		initblock[i] = boardram[(iaddr + i) & RAM_MASK];
 	write_log (_T("A2065: Initialization block2:\n"));
 	for (int i = 0; i < 24; i++)
 		write_log (_T(".%02X"), p[i]);
