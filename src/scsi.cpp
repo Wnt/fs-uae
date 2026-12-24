@@ -114,8 +114,23 @@ static int scsi_data_dir(struct scsi_data *sd)
 	return 0;
 }
 
+/* Largest single transfer an emulated SCSI target accepts. */
+#define SCSI_MAX_TRANSFER (64 * 1024 * 1024)
+
+static uae_s64 scsi_blocks10(struct scsi_data *sd)
+{
+	return (uae_s64)((sd->cmd[7] << 8) | sd->cmd[8]) * sd->blocksize;
+}
+
+static uae_s64 scsi_blocks12(struct scsi_data *sd)
+{
+	uae_u32 blocks = ((uae_u32)sd->cmd[6] << 24) | (sd->cmd[7] << 16) | (sd->cmd[8] << 8) | sd->cmd[9];
+	return (uae_s64)blocks * sd->blocksize;
+}
+
 bool scsi_emulate_analyze (struct scsi_data *sd)
 {
+	uae_s64 xfer;
 	int cmd_len, data_len, data_len2, tmp_len;
 
 	data_len = sd->data_len;
@@ -146,15 +161,21 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 		data_len = 8;
 	break;
 	case 0x08: // READ(6)
-		data_len2 = sd->cmd[4] * sd->blocksize;
+		data_len2 = (sd->cmd[4] ? sd->cmd[4] : 256) * sd->blocksize;
 		scsi_grow_buffer(sd, data_len2);
 	break;
 	case 0x28: // READ(10)
-		data_len2 = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * (uae_s64)sd->blocksize;
+		xfer = scsi_blocks10(sd);
+		if (xfer > SCSI_MAX_TRANSFER)
+			goto nocmd;
+		data_len2 = (int)xfer;
 		scsi_grow_buffer(sd, data_len2);
 	break;
 	case 0xa8: // READ(12)
-		data_len2 = ((sd->cmd[6] << 24) | (sd->cmd[7] << 16) | (sd->cmd[8] << 8) | (sd->cmd[9] << 0)) * (uae_s64)sd->blocksize;
+		xfer = scsi_blocks12(sd);
+		if (xfer > SCSI_MAX_TRANSFER)
+			goto nocmd;
+		data_len2 = (int)xfer;
 		scsi_grow_buffer(sd, data_len2);
 	break;
 	case 0x0f: // WRITE SECTOR BUFFER
@@ -170,13 +191,19 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 	case 0x2a: // WRITE(10)
 		if (sd->device_type == UAEDEV_CD)
 			goto nocmd;
-		data_len = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * (uae_s64)sd->blocksize;
+		xfer = scsi_blocks10(sd);
+		if (xfer > SCSI_MAX_TRANSFER)
+			goto nocmd;
+		data_len = (int)xfer;
 		scsi_grow_buffer(sd, data_len);
 	break;
 	case 0xaa: // WRITE(12)
 		if (sd->device_type == UAEDEV_CD)
 			goto nocmd;
-		data_len = ((sd->cmd[6] << 24) | (sd->cmd[7] << 16) | (sd->cmd[8] << 8) | (sd->cmd[9] << 0)) * (uae_s64)sd->blocksize;
+		xfer = scsi_blocks12(sd);
+		if (xfer > SCSI_MAX_TRANSFER)
+			goto nocmd;
+		data_len = (int)xfer;
 		scsi_grow_buffer(sd, data_len);
 	break;
 	case 0xbe: // READ CD
@@ -190,7 +217,10 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 	break;
 	case 0x2f: // VERIFY
 		if (sd->cmd[1] & 2) {
-			sd->data_len = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * (uae_s64)sd->blocksize;
+			xfer = scsi_blocks10(sd);
+			if (xfer > SCSI_MAX_TRANSFER)
+				goto nocmd;
+			sd->data_len = (int)xfer;
 			scsi_grow_buffer(sd, sd->data_len);
 			sd->direction = 1;
 		} else {
@@ -549,7 +579,7 @@ int scsi_send_data(struct scsi_data *sd, uae_u8 b)
 
 int scsi_receive_data(struct scsi_data *sd, uae_u8 *b, bool next)
 {
-	if (!sd->data_len)
+	if (!sd->data_len || sd->offset < 0 || sd->offset >= sd->buffer_size)
 		return -1;
 	*b = sd->buffer[sd->offset];
 	if (next) {

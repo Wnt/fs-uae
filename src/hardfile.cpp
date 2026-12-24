@@ -1079,7 +1079,7 @@ static uae_u64 cmd_readx (struct hardfiledata *hfd, uae_u8 *dataptr, uae_u64 off
 static uae_u64 cmd_read (struct hardfiledata *hfd, uaecptr dataptr, uae_u64 offset, uae_u64 len)
 {
 	addrbank *bank_data = &get_mem_bank (dataptr);
-	if (!len || !bank_data || !bank_data->check (dataptr, len))
+	if (!len || len > 0x40000000 || !bank_data || !bank_data->check (dataptr, len))
 		return 0;
 	return cmd_readx (hfd, bank_data->xlateaddr (dataptr), offset, len);
 }
@@ -1092,7 +1092,7 @@ static uae_u64 cmd_writex (struct hardfiledata *hfd, uae_u8 *dataptr, uae_u64 of
 static uae_u64 cmd_write (struct hardfiledata *hfd, uaecptr dataptr, uae_u64 offset, uae_u64 len)
 {
 	addrbank *bank_data = &get_mem_bank (dataptr);
-	if (!len || !bank_data || !bank_data->check (dataptr, len))
+	if (!len || len > 0x40000000 || !bank_data || !bank_data->check (dataptr, len))
 		return 0;
 	return cmd_writex (hfd, bank_data->xlateaddr (dataptr), offset, len);
 }
@@ -1100,7 +1100,7 @@ static uae_u64 cmd_write (struct hardfiledata *hfd, uaecptr dataptr, uae_u64 off
 static int checkbounds (struct hardfiledata *hfd, uae_u64 offset, uae_u64 len)
 {
 	uae_u64 max = hfd->virtsize;
-	if (offset >= max || offset + len > max || (offset > 0xffffffff && (uae_s64)offset < 0)) {
+	if (offset >= max || len > max || offset + len > max || (offset > 0xffffffff && (uae_s64)offset < 0)) {
 		write_log (_T("UAEHF SCSI: out of bounds, %08X-%08X + %08X-%08X > %08X-%08X\n"),
 			(uae_u32)(offset >> 32),(uae_u32)offset,(uae_u32)(len >> 32),(uae_u32)len,
 			(uae_u32)(max >> 32),(uae_u32)max);
@@ -1773,6 +1773,28 @@ scsi_done:
 	return status;
 }
 
+/* Number of bytes a command moves through the caller's data buffer. */
+static uae_u64 scsi_hd_transfer_len (const uae_u8 *cmdbuf, int blocksize)
+{
+	switch (cmdbuf[0])
+	{
+	case 0x08: /* READ (6) */
+	case 0x0a: /* WRITE (6) */
+		return (uae_u64)(cmdbuf[4] ? cmdbuf[4] : 256) * blocksize;
+	case 0x28: /* READ (10) */
+	case 0x2a: /* WRITE (10) */
+		return (uae_u64)((cmdbuf[7] << 8) | cmdbuf[8]) * blocksize;
+	case 0x2f: /* VERIFY (10) */
+		return cmdbuf[1] & 2 ? (uae_u64)((cmdbuf[7] << 8) | cmdbuf[8]) * blocksize : 0;
+	case 0xa8: /* READ (12) */
+	case 0xaa: /* WRITE (12) */
+		return (uae_u64)rl ((uae_u8*)cmdbuf + 6) * blocksize;
+	case 0x0c: /* INITIALIZE DRIVE CHARACTERISTICS */
+		return 8;
+	}
+	return 0;
+}
+
 static int handle_scsi (uaecptr request, struct hardfiledata *hfd)
 {
 	uae_u32 acmd = get_long (request + 40);
@@ -1791,8 +1813,11 @@ static int handle_scsi (uaecptr request, struct hardfiledata *hfd)
 	uae_u8 *scsi_data_ptr = NULL;
 	addrbank *bank_data = &get_mem_bank (scsi_data);
 
-	if (bank_data  && bank_data->check (scsi_data, scsi_len))
+	if (scsi_len > 0 && bank_data && bank_data->check (scsi_data, scsi_len))
 		scsi_data_ptr = bank_data->xlateaddr (scsi_data);
+	if (scsi_cmd_len > 16)
+		return IOERR_BADLENGTH;
+	memset (cmdbuf, 0, sizeof cmdbuf);
 	scsi_sense_len  = (scsi_flags & 4) ? 4 : /* SCSIF_OLDAUTOSENSE */
 		(scsi_flags & 2) ? scsi_sense_len : /* SCSIF_AUTOSENSE */
 		32;
@@ -1806,6 +1831,12 @@ static int handle_scsi (uaecptr request, struct hardfiledata *hfd)
 		scsi_log (_T("%02X%c"), get_byte (scsi_cmd + i), i < scsi_cmd_len - 1 ? '.' : ' ');
 	}
 	scsi_log (_T("\n"));
+
+	/* The whole transfer must fit in the buffer the request describes. */
+	if (scsi_hd_transfer_len (cmdbuf, hfd->ci.blocksize) > (uae_u64)(scsi_data_ptr ? scsi_len : 0)) {
+		put_long (acmd + 8, 0);
+		return IOERR_BADLENGTH;
+	}
 
 	status = scsi_hd_emulate (hfd, NULL, cmdbuf, scsi_cmd_len, scsi_data_ptr, &scsi_len, reply, &reply_len, sense, &sense_len);
 
@@ -1968,7 +1999,9 @@ static int start_thread (TrapContext *context, int unit)
 
 static int mangleunit (int unit)
 {
-	if (unit <= 99)
+	if (unit < 0)
+		return -1;
+	if (unit < MAX_FILESYSTEM_UNITS)
 		return unit;
 	if (unit == 100)
 		return 8;
@@ -2069,7 +2102,7 @@ static uae_u32 hardfile_do_io (struct hardfiledata *hfd, struct hardfileprivdata
 			unaligned (cmd, offset, len, hfd->ci.blocksize);
 			goto bad_len;
 		}
-		if (len + offset > hfd->virtsize) {
+		if ((uae_u64)len + offset > hfd->virtsize) {
 			outofbounds (cmd, offset, len, hfd->virtsize);
 			goto bad_len;
 		}
@@ -2114,7 +2147,7 @@ static uae_u32 hardfile_do_io (struct hardfiledata *hfd, struct hardfileprivdata
 				unaligned (cmd, offset, len, hfd->ci.blocksize);
 				goto bad_len;
 			}
-			if (len + offset > hfd->virtsize) {
+			if ((uae_u64)len + offset > hfd->virtsize) {
 				outofbounds (cmd, offset, len, hfd->virtsize);
 				goto bad_len;
 			}
@@ -2283,6 +2316,10 @@ static uae_u32 REGPARAM2 hardfile_abortio (TrapContext *context)
 {
 	uae_u32 request = m68k_areg (regs, 1);
 	int unit = mangleunit (get_long (request + 24));
+	if (unit < 0) {
+		put_byte (request + 31, 32);
+		return 32;
+	}
 	struct hardfiledata *hfd = get_hardfile_data (unit);
 	struct hardfileprivdata *hfpd = &hardfpd[unit];
 
@@ -2332,6 +2369,10 @@ static uae_u32 REGPARAM2 hardfile_beginio (TrapContext *context)
 	uae_u8 flags = get_byte (request + 30);
 	int cmd = get_word (request + 28);
 	int unit = mangleunit (get_long (request + 24));
+	if (unit < 0) {
+		put_byte (request + 31, 32);
+		return 32;
+	}
 	struct hardfiledata *hfd = get_hardfile_data (unit);
 	struct hardfileprivdata *hfpd = &hardfpd[unit];
 	int canquick;
