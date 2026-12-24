@@ -891,6 +891,11 @@ bool cpuboard_is_ppcboard_irq(void)
 	return false;
 }
 
+#ifndef WITH_PPC
+static void uae_ppc_wakeup_main_stub(void) { }
+#define uae_ppc_wakeup_main uae_ppc_wakeup_main_stub
+#endif
+
 void cpuboard_rethink(void)
 {
 	if (is_csmk3() || is_blizzardppc()) {
