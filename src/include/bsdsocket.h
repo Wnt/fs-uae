@@ -28,6 +28,7 @@ extern void deinit_socket_layer (void);
 
 /* inital size of per-process descriptor table (currently fixed) */
 #define DEFAULT_DTABLE_SIZE 64
+#define MAX_DTABLE_SIZE 512
 
 #define SCRATCHBUFSIZE 128
 
@@ -45,6 +46,7 @@ extern void deinit_socket_layer (void);
 struct socketbase {
     struct socketbase *next;
     struct socketbase *nextsig;	/* queue for tasks to signal */
+    uae_u32 id;			/* what the guest's library base holds */
 
     uaecptr sysbase;
 	int dosignal;		/* signal flag */
@@ -84,6 +86,7 @@ struct socketbase {
     void *hEvent;		/* thread event handle */
 #else
     uae_sem_t sem;		/* semaphore to notify the socket thread of work */
+    uae_sem_t idle;		/* held while the socket thread owns the fields below */
     uae_thread_id thread;	/* socket thread */
     int  sockabort[2];		/* pipe used to tell the thread to abort a select */
     int action;
@@ -166,6 +169,10 @@ extern void releasesock (TrapContext*, SB, int);
 
 extern void waitsig (TrapContext *context, SB);
 extern void cancelsig (TrapContext *context, SB);
+
+extern void forgetsock (SOCKET_TYPE);
+extern bool guest_string (uae_char *dst, uaecptr src, int size);
+extern uae_u8 *guest_buffer (uaecptr addr, uae_u32 len);
 
 extern int host_sbinit (TrapContext*, SB);
 extern void host_sbcleanup (SB);

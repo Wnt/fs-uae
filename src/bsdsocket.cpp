@@ -57,8 +57,50 @@ struct sockd {
 	uae_u32 sockpoolflags[SOCKPOOLSIZE];
 };
 
+static uae_u32 last_sb_id;
 static long curruniqid = 65536;
 static struct sockd *sockdata;
+
+/* Copy a guest string into a bounded host buffer. False if it is not a
+ * terminated string that lies in guest memory. */
+bool guest_string (uae_char *dst, uaecptr src, int size)
+{
+	for (int i = 0; i < size; i++) {
+		if (!valid_address (src + i, 1))
+			break;
+		dst[i] = get_byte (src + i);
+		if (!dst[i])
+			return true;
+	}
+	dst[0] = 0;
+	return false;
+}
+
+/* Host view of a guest buffer, or NULL unless all of it is guest RAM. */
+uae_u8 *guest_buffer (uaecptr addr, uae_u32 len)
+{
+	addrbank *ab = &get_mem_bank (addr);
+	if (len > 16777215 || !(ab->flags & ABFLAG_RAM) || !valid_address (addr, len ? len : 1))
+		return NULL;
+	return get_real_address (addr);
+}
+
+/* A host socket is gone: no table may keep its number. */
+void forgetsock (SOCKET_TYPE s)
+{
+	if (s < 0)
+		return;
+	for (struct socketbase *sb = socketbases; sb; sb = sb->next) {
+		for (int i = 0; i < sb->dtablesize; i++) {
+			if (sb->dtable[i] == s)
+				sb->dtable[i] = -1;
+		}
+	}
+	for (int i = 0; i < SOCKPOOLSIZE; i++) {
+		if (sockdata->sockpoolids[i] != UNIQUE_ID && sockdata->sockpoolsocks[i] == s)
+			sockdata->sockpoolids[i] = UNIQUE_ID;
+	}
+}
 
 uae_u32 strncpyha (uae_u32 dst, const uae_char *src, int size)
 {
@@ -111,16 +153,17 @@ uae_u32 addmem (uae_u32 * dst, const uae_char *src, int len)
 static uae_u32 gettask (TrapContext *context)
 {
 	uae_u32 currtask, a1 = m68k_areg (regs, 1);
-	TCHAR *tskname;
 
 	m68k_areg (regs, 1) = 0;
 	currtask = CallLib (context, get_long (4), -0x126); /* FindTask */
 
 	m68k_areg (regs, 1) = a1;
 
-	tskname = au((char*)get_real_address (get_long (currtask + 10)));
-	BSDTRACE ((_T("[%s] "), tskname));
-	xfree (tskname);
+	if (ISBSDTRACE) {
+		uae_char tskname[64];
+		guest_string (tskname, get_long (currtask + 10), sizeof tskname);
+		write_log (_T("[%s] "), tskname);
+	}
 	return currtask;
 }
 
@@ -261,21 +304,18 @@ SOCKET_TYPE getsock (SB, int sd)
 	}
 	if (sb->dtable[sd - 1] == INVALID_SOCKET) {
 		struct socketbase *sb1, *nsb;
-		uaecptr ot;
+		uae_char name[256], name1[256];
 		if (!addr_valid (_T("getsock1"), sb->ownertask + 10, 4))
 			return -1;
-		ot = get_long (sb->ownertask + 10);
-		if (!addr_valid (_T("getsock2"), ot, 1))
+		if (!guest_string (name, get_long (sb->ownertask + 10), sizeof name))
 			return -1;
 		// Fix for Newsrog (All Tasks of Newsrog using the same dtable)
 		for (sb1 = socketbases; sb1; sb1 = nsb) {
-			uaecptr ot1;
 			if (!addr_valid (_T("getsock3"), sb1->ownertask + 10, 4))
 				break;
-			ot1 = get_long (sb1->ownertask + 10);
-			if (!addr_valid (_T("getsock4"), ot1, 1))
+			if (!guest_string (name1, get_long (sb1->ownertask + 10), sizeof name1))
 				break;
-			if (strcmp((char*)get_real_address (ot1), (char*)get_real_address (ot)) == 0) {
+			if (strcmp (name1, name) == 0 && sd - 1 < sb1->dtablesize) {
 				// Task with same name already exists -> use same dtable
 				if (sb1->dtable[sd - 1] != INVALID_SOCKET)
 					return sb1->dtable[sd - 1];
@@ -398,8 +438,8 @@ static struct socketbase *alloc_socketbase (TrapContext *context)
 
 		sb->dtablesize = DEFAULT_DTABLE_SIZE;
 		/* @@@ check malloc() result */
-		sb->dtable = (SOCKET*)malloc (sb->dtablesize * sizeof (*sb->dtable));
-		sb->ftable = (int*)malloc (sb->dtablesize * sizeof (*sb->ftable));
+		sb->dtable = xcalloc (SOCKET, sb->dtablesize);
+		sb->ftable = xcalloc (int, sb->dtablesize);
 
 		for (i = sb->dtablesize; i--;)
 			sb->dtable[i] = -1;
@@ -410,8 +450,14 @@ static struct socketbase *alloc_socketbase (TrapContext *context)
 		sb->logmask = 0xff;
 
 		if (!host_sbinit (context, sb)) {
-			/* @@@ free everything   */
+			free (sb->dtable);
+			free (sb->ftable);
+			free (sb);
+			return NULL;
 		}
+		if (++last_sb_id == 0)
+			++last_sb_id;
+		sb->id = last_sb_id;
 
 		locksigqueue();
 
@@ -426,9 +472,27 @@ static struct socketbase *alloc_socketbase (TrapContext *context)
 	return NULL;
 }
 
-STATIC_INLINE struct socketbase *get_socketbase (TrapContext *context)
+/* The library base in A6 is guest memory, so it carries only an id; NULL when
+ * that id names no open library. */
+static struct socketbase *get_socketbase (TrapContext *context)
 {
-	return (struct socketbase*)get_pointer (m68k_areg (regs, 6) + offsetof (struct UAEBSDBase, sb));
+	uaecptr addr = m68k_areg (regs, 6) + offsetof (struct UAEBSDBase, sb);
+	if (!valid_address (addr, 8))
+		return NULL;
+	uae_u32 id = get_long (addr + 4);
+	for (struct socketbase *sb = socketbases; sb; sb = sb->next) {
+		if (id != 0 && sb->id == id)
+			return sb;
+	}
+	return NULL;
+}
+
+/* Library vectors that work on an open library base. */
+template <TrapHandler handler> static uae_u32 REGPARAM2 with_socketbase (TrapContext *context)
+{
+	if (!get_socketbase (context))
+		return -1;
+	return handler (context);
 }
 
 static void free_socketbase (TrapContext *context)
@@ -461,6 +525,11 @@ static void free_socketbase (TrapContext *context)
 
 		free (sb->dtable);
 		free (sb->ftable);
+		free (sb->mtable);
+		sb->dtable = NULL;
+		sb->ftable = NULL;
+		sb->mtable = NULL;
+		sb->dtablesize = 0;
 
 		locksigqueue ();
 
@@ -490,7 +559,8 @@ static void free_socketbase (TrapContext *context)
 
 		unlocksigqueue ();
 
-		free (sb);
+		/* The structure itself stays allocated: a call the guest abandoned
+		 * may still return through it. */
 	}
 }
 
@@ -520,7 +590,8 @@ static uae_u32 REGPARAM2 bsdsocklib_Open (TrapContext *context)
 		m68k_dreg (regs, 1) = 0;
 		result = CallLib (context, sb->sysbase, -0x54); /* MakeLibrary */
 
-		put_pointer (result + offsetof (struct UAEBSDBase, sb), sb);
+		put_long (result + offsetof (struct UAEBSDBase, sb), 0);
+		put_long (result + offsetof (struct UAEBSDBase, sb) + 4, sb->id);
 
 		BSDTRACE ((_T("%0x [%d]\n"), result, opencount));
 	} else
@@ -711,6 +782,11 @@ static uae_u32 bsdsocklib_SetDTableSize (SB, int newSize)
 		/* I don't support lowering the size */
 		return 0;
 	}
+	if (newSize > MAX_DTABLE_SIZE) {
+		sb->resultval = -1;
+		bsdsocklib_seterrno (sb, 22); /* EINVAL */
+		return -1;
+	}
 
 	newdtable = xcalloc (int, newSize);
 	newftable = xcalloc (int, newSize);
@@ -727,8 +803,9 @@ static uae_u32 bsdsocklib_SetDTableSize (SB, int newSize)
 
 	memcpy (newdtable, sb->dtable, sb->dtablesize * sizeof(*sb->dtable));
 	memcpy (newftable, sb->ftable, sb->dtablesize * sizeof(*sb->ftable));
-	memcpy (newmtable, sb->mtable, sb->dtablesize * sizeof(*sb->mtable));
-	for (i = sb->dtablesize + 1; i < newSize; i++)
+	if (sb->mtable)
+		memcpy (newmtable, sb->mtable, sb->dtablesize * sizeof(*sb->mtable));
+	for (i = sb->dtablesize; i < newSize; i++)
 		newdtable[i] = -1;
 
 	sb->dtablesize = newSize;
@@ -766,7 +843,7 @@ static uae_u32 REGPARAM2 bsdsocklib_ObtainSocket (TrapContext *context)
 
 	BSDTRACE ((_T("ObtainSocket(%d,%d,%d,%d) -> "), id, m68k_dreg (regs, 1), m68k_dreg (regs, 2), m68k_dreg (regs, 3)));
 
-	i = sockpoolindex (id);
+	i = id == UNIQUE_ID ? -1 : sockpoolindex (id);
 
 	if (i == -1) {
 		BSDTRACE ((_T("[invalid key]\n")));
@@ -898,6 +975,12 @@ static uae_u32 REGPARAM2 bsdsocklib_ReleaseCopyOfSocket (TrapContext *context)
 			write_log (_T("bsdsocket: ERROR: Global socket pool overflow\n"));
 			return -1;
 		}
+#ifndef _WIN32
+		/* the pool owns its copy, whatever happens to the original */
+		s = dup (s);
+		if (s == -1)
+			return -1;
+#endif
 		sockdata->sockpoolids[i] = id;
 		sockdata->sockpoolsocks[i] = s;
 		sockdata->sockpoolflags[i] = flags;
@@ -1071,8 +1154,6 @@ static uae_u32 REGPARAM2 bsdsocklib_gethostname (TrapContext *context)
 
 static uae_u32 REGPARAM2 bsdsocklib_gethostid (TrapContext *context)
 {
-	write_log (_T("bsdsocket: WARNING: Process '%s' calls deprecated function gethostid() - returning 127.0.0.1\n"),
-		get_real_address (get_long (gettask (context) + 10)));
 	return 0x7f000001;
 }
 
@@ -1444,7 +1525,7 @@ static uae_u32 REGPARAM2 bsdsocklib_SocketBaseTagList (TrapContext *context)
 							ulTmp = currval;
 						}
 						BSDTRACE ((_T("IOERRNOSTRPTR),%lu"), ulTmp));
-						if (ulTmp < number_sys_error) {
+						if (ulTmp < number_io_error) {
 							tagcopy (currtag, currval, tagptr, &iotextptrs[ulTmp]);
 						} else {
 							tagcopy (currtag, currval, tagptr, &strErrptr);
@@ -1463,7 +1544,7 @@ static uae_u32 REGPARAM2 bsdsocklib_SocketBaseTagList (TrapContext *context)
 							ulTmp = currval;
 						}
 						BSDTRACE ((_T("S2ERRNOSTRPTR),%lu"), ulTmp));
-						if (ulTmp < number_sys_error) {
+						if (ulTmp < number_sana2io_error) {
 							tagcopy (currtag, currval, tagptr, &sana2iotextptrs[ulTmp]);
 						} else {
 							tagcopy (currtag, currval, tagptr, &strErrptr);
@@ -1482,7 +1563,7 @@ static uae_u32 REGPARAM2 bsdsocklib_SocketBaseTagList (TrapContext *context)
 							ulTmp = currval;
 						}
 						BSDTRACE ((_T("S2WERRNOSTRPTR),%lu"), ulTmp));
-						if (ulTmp < number_sys_error) {
+						if (ulTmp < number_sana2wire_error) {
 							tagcopy (currtag, currval, tagptr, &sana2wiretextptrs[ulTmp]);
 						} else {
 							tagcopy (currtag, currval, tagptr, &strErrptr);
@@ -1692,9 +1773,11 @@ void bsdlib_reset (void)
 
 		write_log (_T("BSDSOCK: cleanup start socket %p\n"), sb);
 		host_sbcleanup (sb);
+		socketbases = nsb;
 
 		free (sb->dtable);
 		free (sb->ftable);
+		free (sb->mtable);
 
 		free (sb);
 	}
@@ -1717,19 +1800,19 @@ void bsdlib_reset (void)
 }
 
 static const TrapHandler sockfuncs[] = {
-	bsdsocklib_init, bsdsocklib_Open, bsdsocklib_Close, bsdsocklib_Expunge,
-	bsdsocklib_socket, bsdsocklib_bind, bsdsocklib_listen, bsdsocklib_accept,
-	bsdsocklib_connect, bsdsocklib_sendto, bsdsocklib_send, bsdsocklib_recvfrom, bsdsocklib_recv,
-	bsdsocklib_shutdown, bsdsocklib_setsockopt, bsdsocklib_getsockopt, bsdsocklib_getsockname,
-	bsdsocklib_getpeername, bsdsocklib_IoctlSocket, bsdsocklib_CloseSocket, bsdsocklib_WaitSelect,
-	bsdsocklib_SetSocketSignals, bsdsocklib_getdtablesize, bsdsocklib_ObtainSocket, bsdsocklib_ReleaseSocket,
-	bsdsocklib_ReleaseCopyOfSocket, bsdsocklib_Errno, bsdsocklib_SetErrnoPtr, bsdsocklib_Inet_NtoA,
-	bsdsocklib_inet_addr, bsdsocklib_Inet_LnaOf, bsdsocklib_Inet_NetOf, bsdsocklib_Inet_MakeAddr,
-	bsdsocklib_inet_network, bsdsocklib_gethostbyname, bsdsocklib_gethostbyaddr, bsdsocklib_getnetbyname,
-	bsdsocklib_getnetbyaddr, bsdsocklib_getservbyname, bsdsocklib_getservbyport, bsdsocklib_getprotobyname,
-	bsdsocklib_getprotobynumber, bsdsocklib_vsyslog, bsdsocklib_Dup2Socket, bsdsocklib_sendmsg,
-	bsdsocklib_recvmsg, bsdsocklib_gethostname, bsdsocklib_gethostid, bsdsocklib_SocketBaseTagList,
-	bsdsocklib_GetSocketEvents
+	bsdsocklib_init, bsdsocklib_Open, with_socketbase<bsdsocklib_Close>, bsdsocklib_Expunge,
+	with_socketbase<bsdsocklib_socket>, with_socketbase<bsdsocklib_bind>, with_socketbase<bsdsocklib_listen>, with_socketbase<bsdsocklib_accept>,
+	with_socketbase<bsdsocklib_connect>, with_socketbase<bsdsocklib_sendto>, with_socketbase<bsdsocklib_send>, with_socketbase<bsdsocklib_recvfrom>, with_socketbase<bsdsocklib_recv>,
+	with_socketbase<bsdsocklib_shutdown>, with_socketbase<bsdsocklib_setsockopt>, with_socketbase<bsdsocklib_getsockopt>, with_socketbase<bsdsocklib_getsockname>,
+	with_socketbase<bsdsocklib_getpeername>, with_socketbase<bsdsocklib_IoctlSocket>, with_socketbase<bsdsocklib_CloseSocket>, with_socketbase<bsdsocklib_WaitSelect>,
+	with_socketbase<bsdsocklib_SetSocketSignals>, with_socketbase<bsdsocklib_getdtablesize>, with_socketbase<bsdsocklib_ObtainSocket>, with_socketbase<bsdsocklib_ReleaseSocket>,
+	with_socketbase<bsdsocklib_ReleaseCopyOfSocket>, with_socketbase<bsdsocklib_Errno>, with_socketbase<bsdsocklib_SetErrnoPtr>, with_socketbase<bsdsocklib_Inet_NtoA>,
+	with_socketbase<bsdsocklib_inet_addr>, with_socketbase<bsdsocklib_Inet_LnaOf>, with_socketbase<bsdsocklib_Inet_NetOf>, with_socketbase<bsdsocklib_Inet_MakeAddr>,
+	with_socketbase<bsdsocklib_inet_network>, with_socketbase<bsdsocklib_gethostbyname>, with_socketbase<bsdsocklib_gethostbyaddr>, with_socketbase<bsdsocklib_getnetbyname>,
+	with_socketbase<bsdsocklib_getnetbyaddr>, with_socketbase<bsdsocklib_getservbyname>, with_socketbase<bsdsocklib_getservbyport>, with_socketbase<bsdsocklib_getprotobyname>,
+	with_socketbase<bsdsocklib_getprotobynumber>, with_socketbase<bsdsocklib_vsyslog>, with_socketbase<bsdsocklib_Dup2Socket>, with_socketbase<bsdsocklib_sendmsg>,
+	with_socketbase<bsdsocklib_recvmsg>, with_socketbase<bsdsocklib_gethostname>, with_socketbase<bsdsocklib_gethostid>, with_socketbase<bsdsocklib_SocketBaseTagList>,
+	with_socketbase<bsdsocklib_GetSocketEvents>
 };
 
 static const TCHAR * const funcnames[] = {

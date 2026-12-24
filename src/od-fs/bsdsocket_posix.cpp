@@ -106,6 +106,34 @@ void clearsockabort (SB);
 
 static uae_sem_t sem_queue;
 
+/* The sets handed to select() hold FD_SETSIZE descriptors. */
+static int selectable (int s)
+{
+    if (s >= FD_SETSIZE) {
+        close (s);
+        errno = EMFILE;
+        return -1;
+    }
+    return s;
+}
+
+/*
+ * Take the operation fields of sb for a new request. The socket thread gives
+ * them back when it has finished; a guest that broke off its previous call
+ * waits here for that moment.
+ */
+static bool begin_op (SB)
+{
+    for (int i = 0; i < 2000; i++) {
+        if (uae_sem_trywait (&sb->idle) == 0)
+            return true;
+        sleep_millis (1);
+    }
+    sb->resultval = -1;
+    bsdsocklib_seterrno (sb, 16); /* EBUSY */
+    return false;
+}
+
 /**
  ** Helper functions
  **/
@@ -472,22 +500,16 @@ STATIC_INLINE void fd_zero (uae_u32 fdset, uae_u32 nfds)
 
 STATIC_INLINE int bsd_amigaside_FD_ISSET (int n, uae_u32 set)
 {
-    uae_u32 foo = get_long (set + (n / 32));
-    if (foo & (1 << (n % 32)))
+    uae_u32 foo = get_long (set + (n / 32) * 4);
+    if (foo & ((uae_u32) 1 << (n % 32)))
         return 1;
     return 0;
 }
 
-STATIC_INLINE void bsd_amigaside_FD_ZERO (uae_u32 set)
-{
-    put_long (set, 0);
-    put_long (set + 4, 0);
-}
-
 STATIC_INLINE void bsd_amigaside_FD_SET (int n, uae_u32 set)
 {
-    set = set + (n / 32);
-    put_long (set, get_long (set) | (1 << (n % 32)));
+    set = set + (n / 32) * 4;
+    put_long (set, get_long (set) | ((uae_u32) 1 << (n % 32)));
 }
 
 static void printSockAddr (struct sockaddr_in *in)
@@ -502,18 +524,20 @@ static void printSockAddr (struct sockaddr_in *in)
  */
 static int copysockaddr_a2n (struct sockaddr_in *addr, uae_u32 a_addr, unsigned int len)
 {
+    memset (addr, 0, sizeof (*addr));
+    addr->sin_family = AF_INET;
+
     if ((len > sizeof (struct sockaddr_in)) || (len < 8))
-    return 1;
+        return 1;
 
     if (a_addr == 0)
         return 0;
 
-    addr->sin_family      = get_byte (a_addr + 1);
+    /* Internet addresses only; AF_UNSPEC undoes a datagram connect(). */
+    if (get_byte (a_addr + 1) == AF_UNSPEC && get_long (a_addr + 4) == 0)
+        addr->sin_family = AF_UNSPEC;
     addr->sin_port        = htons (get_word (a_addr + 2));
     addr->sin_addr.s_addr = htonl (get_long (a_addr + 4));
-
-    if (len > 8)
-        memcpy (&addr->sin_zero, get_real_address (a_addr + 8), len - 8);   /* Pointless? */
 
     return 0;
 }
@@ -534,8 +558,8 @@ static int copysockaddr_n2a (uae_u32 a_addr, const struct sockaddr_in *addr, uns
     put_word (a_addr + 2, ntohs (addr->sin_port));
     put_long (a_addr + 4, ntohl (addr->sin_addr.s_addr));
 
-    if (len > 8)
-        memset (get_real_address (a_addr + 8), 0, len - 8);
+    for (unsigned int i = 8; i < len && i < sizeof (struct sockaddr_in); i++)
+        put_byte (a_addr + i, 0);
 
     return 0;
 }
@@ -693,7 +717,7 @@ uae_u32 bsdthr_WaitSelect (SB)
             r = 0;
             for (set = 0; set < 3; set++)
             if (sb->sets [set] != 0)
-            bsd_amigaside_FD_ZERO (sb->sets [set]);
+            fd_zero (sb->sets [set], sb->nfds);
             clearsockabort (sb);
         }
     else
@@ -701,7 +725,7 @@ uae_u32 bsdthr_WaitSelect (SB)
         for (set = 0; set < 3; set++) {
             a_set = sb->sets [set];
             if (a_set != 0) {
-                bsd_amigaside_FD_ZERO (a_set);
+                fd_zero (a_set, sb->nfds);
                 for (i = 0; i < sb->nfds; i++) {
                     a_s = getsock (sb, i + 1);
                     if (a_s != -1) {
@@ -717,7 +741,7 @@ uae_u32 bsdthr_WaitSelect (SB)
     } else if (r == 0) {         /* Timeout. I think we're supposed to clear the sets.. */
         for (set = 0; set < 3; set++)
         if (sb->sets [set] != 0)
-        bsd_amigaside_FD_ZERO (sb->sets [set]);
+        fd_zero (sb->sets [set], sb->nfds);
     }
     DEBUG_LOG ("WaitSelect: r=%d errno=%d\n", r, errno);
     return r;
@@ -730,11 +754,16 @@ uae_u32 bsdthr_Accept_2 (SB)
     struct sockaddr_in addr;
     socklen_t hlen = sizeof (struct sockaddr_in);
 
-    if ((s = accept (sb->s, (struct sockaddr *)&addr, &hlen)) >= 0) {
+    if ((s = selectable (accept (sb->s, (struct sockaddr *)&addr, &hlen))) >= 0) {
         if ((flags = fcntl (s, F_GETFL)) == -1)
             flags = 0;
         fcntl (s, F_SETFL, flags & ~O_NONBLOCK); /* @@@ Don't do this if it's supposed to stay nonblocking... */
         s2 = getsd (sb->context, sb, s);
+        if (s2 == -1) {
+            close (s);
+            errno = EMFILE;
+            return -1;
+        }
         sb->ftable[s2-1] = sb->ftable[sb->len]; /* new socket inherits the old socket's properties */
         DEBUG_LOG ("Accept: AmigaSide %d, NativeSide %d, len %d(%d)", sb->resultval, s, hlen, get_long (sb->a_addrlen));
         printSockAddr (&addr);
@@ -889,6 +918,7 @@ static void *bsdlib_threadfunc (void *arg)
         DEBUG_LOG ("THREAD_END\n");
 
         uae_sem_destroy (&sb->sem);
+        uae_sem_destroy (&sb->idle);
         return NULL;
 
         case 1:       /* Connect */
@@ -905,7 +935,12 @@ static void *bsdlib_threadfunc (void *arg)
         break;
 
         case 4: {     /* Gethostbyname */
-        struct hostent *tmphostent = gethostbyname ((char *)get_real_address (sb->name));
+        char name[256];
+        struct hostent *tmphostent = NULL;
+        if (guest_string (name, sb->name, sizeof name))
+            tmphostent = gethostbyname (name);
+        else
+            h_errno = HOST_NOT_FOUND;
 
         if (tmphostent) {
             copyHostent (tmphostent, sb);
@@ -925,7 +960,13 @@ static void *bsdlib_threadfunc (void *arg)
         break;
 
         case 7: {
-        struct hostent *tmphostent = gethostbyaddr (get_real_address (sb->name), sb->a_addrlen, sb->flags);
+        struct hostent *tmphostent = NULL;
+        struct in_addr in;
+        if (sb->a_addrlen == sizeof in && sb->flags == AF_INET) {
+            in.s_addr = htonl (get_long (sb->name));
+            tmphostent = gethostbyaddr (&in, sizeof in, AF_INET);
+        } else
+            h_errno = HOST_NOT_FOUND;
 
         if (tmphostent) {
             copyHostent (tmphostent, sb);
@@ -937,6 +978,7 @@ static void *bsdlib_threadfunc (void *arg)
         }
     }
     SETERRNO;
+    uae_sem_post (&sb->idle);
     SETSIGNAL;
     }
     return NULL;        /* Just to keep GCC happy.. */
@@ -947,12 +989,15 @@ static void *bsdlib_threadfunc (void *arg)
 
 void host_connect (TrapContext *context, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
 {
-    sb->s = getsock (sb, sd + 1);
-    if (sb->s == -1) {
+    int s = getsock (sb, sd + 1);
+    if (s == -1) {
         sb->resultval = -1;
         bsdsocklib_seterrno (sb, 9); /* EBADF */
         return;
     }
+    if (!begin_op (sb))
+        return;
+    sb->s         = s;
     sb->a_addr    = name;
     sb->a_addrlen = namelen;
     sb->action    = 1;
@@ -964,15 +1009,25 @@ void host_connect (TrapContext *context, SB, uae_u32 sd, uae_u32 name, uae_u32 n
 
 void host_sendto (TrapContext *context, SB, uae_u32 sd, uae_u32 msg, uae_u32 len, uae_u32 flags, uae_u32 to, uae_u32 tolen)
 {
-    sb->s = getsock (sb, sd + 1);
-    if (sb->s == -1) {
+    uae_u8 *buf;
+    int s = getsock (sb, sd + 1);
+    if (s == -1) {
         sb->resultval = -1;
         bsdsocklib_seterrno (sb, 9); /* EBADF */
         return;
     }
-    sb->buf    = get_real_address (msg);
+    buf = guest_buffer (msg, len);
+    if (!buf) {
+        sb->resultval = -1;
+        bsdsocklib_seterrno (sb, 14); /* EFAULT */
+        return;
+    }
+    if (!begin_op (sb))
+        return;
+    sb->s      = s;
+    sb->buf    = buf;
     sb->len    = len;
-    sb->flags  = flags;
+    sb->flags  = flags & 0xff;
     sb->to     = to;
     sb->tolen  = tolen;
     sb->action = 2;
@@ -985,6 +1040,7 @@ void host_sendto (TrapContext *context, SB, uae_u32 sd, uae_u32 msg, uae_u32 len
 void host_recvfrom (TrapContext *context, SB, uae_u32 sd, uae_u32 msg, uae_u32 len, uae_u32 flags, uae_u32 addr, uae_u32 addrlen)
 {
     int s = getsock (sb, sd + 1);
+    uae_u8 *buf;
 
     DEBUG_LOG ("Recv[from](%p, %x, %x, %d, %x, %x, %u)\n",
            sb, sd, msg, len, flags, addr, addrlen);
@@ -995,10 +1051,18 @@ void host_recvfrom (TrapContext *context, SB, uae_u32 sd, uae_u32 msg, uae_u32 l
         return;
     }
 
+    buf = guest_buffer (msg, len);
+    if (!buf) {
+        sb->resultval = -1;
+        bsdsocklib_seterrno (sb, 14); /* EFAULT */
+        return;
+    }
+    if (!begin_op (sb))
+        return;
     sb->s      = s;
-    sb->buf    = get_real_address (msg);
+    sb->buf    = buf;
     sb->len    = len;
-    sb->flags  = flags;
+    sb->flags  = flags & 0xff;
     sb->from   = addr;
     sb->fromlen= addrlen;
     sb->action = 3;
@@ -1020,8 +1084,14 @@ void host_setsockopt (SB, uae_u32 sd, uae_u32 level, uae_u32 optname, uae_u32 op
         return;
     }
 
+    if (optlen > 256) {
+        sb->resultval = -1;
+        bsdsocklib_seterrno (sb, 22); /* EINVAL */
+        return;
+    }
     if (optval) {
-        buf = malloc(optlen);
+        /* the converted value is an int whatever length the guest gave */
+        buf = calloc (1, optlen + sizeof (int));
         mapsockoptvalue(nativelevel, nativeoptname, optval, buf);
     } else {
         buf = NULL;
@@ -1094,6 +1164,8 @@ uae_u32 host_getpeername (SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
 
 void host_gethostbynameaddr (TrapContext *context, SB, uae_u32 name, uae_u32 namelen, long addrtype)
 {
+    if (!begin_op (sb))
+        return;
     sb->name      = name;
     sb->a_addrlen = namelen;
     sb->flags     = addrtype;
@@ -1112,6 +1184,10 @@ void host_WaitSelect (TrapContext *context, SB, uae_u32 nfds, uae_u32 readfds, u
 {
     uae_u32 wssigs = (sigmp) ? get_long (sigmp) : 0;
     uae_u32 sigs;
+
+    /* No set can name more descriptors than the table holds. */
+    if (nfds > MAX_DTABLE_SIZE)
+        nfds = MAX_DTABLE_SIZE;
 
     if (wssigs) {
         m68k_dreg (regs, 0) = 0;
@@ -1145,6 +1221,8 @@ void host_WaitSelect (TrapContext *context, SB, uae_u32 nfds, uae_u32 readfds, u
         return;
     }
 
+    if (!begin_op (sb))
+        return;
     sb->nfds = nfds;
     sb->sets [0] = readfds;
     sb->sets [1] = writefds;
@@ -1195,14 +1273,17 @@ void host_WaitSelect (TrapContext *context, SB, uae_u32 nfds, uae_u32 readfds, u
 
 void host_accept (TrapContext *context, SB, uae_u32 sd, uae_u32 name, uae_u32 namelen)
 {
-    sb->s = getsock (sb, sd + 1);
-    if (sb->s == -1) {
+    int s = getsock (sb, sd + 1);
+    if (s == -1) {
         sb->resultval = -1;
         bsdsocklib_seterrno (sb, 9); /* EBADF */
         return;
     }
 
-    DEBUG_LOG ("accept(%d, %x, %x)\n", sb->s, name, namelen);
+    DEBUG_LOG ("accept(%d, %x, %x)\n", s, name, namelen);
+    if (!begin_op (sb))
+        return;
+    sb->s         = s;
     sb->a_addr    = name;
     sb->a_addrlen = namelen;
     sb->action    = 6;
@@ -1225,13 +1306,25 @@ int host_socket (TrapContext *context, SB, int af, int type, int protocol)
            type == SOCK_STREAM ? "SOCK_STREAM" : type == SOCK_DGRAM ?
            "SOCK_DGRAM " : "SOCK_RAW", protocol);
 
-    if ((s = socket (af, type, protocol)) == -1)  {
+    /* The guest's sockets are internet sockets: no host-local families, and
+     * raw access only for ICMP (ping). */
+    if (af != AF_INET || (type != SOCK_STREAM && type != SOCK_DGRAM &&
+        !(type == SOCK_RAW && protocol == IPPROTO_ICMP))) {
+        bsdsocklib_seterrno (sb, 43); /* EPROTONOSUPPORT */
+        return -1;
+    }
+
+    if ((s = selectable (socket (af, type, protocol))) == -1)  {
         SETERRNO;
         DEBUG_LOG ("failed (%d)\n", sb->sb_errno);
         return -1;
     } else {
         int arg = 1;
         sd = getsd (context, sb, s);
+        if (sd == -1) {
+            close (s);
+            return -1;
+        }
         setsockopt (s, SOL_SOCKET, SO_REUSEADDR, &arg, sizeof(arg));
     }
 
@@ -1290,9 +1383,10 @@ uae_u32 host_listen (TrapContext *context, SB, uae_u32 sd, uae_u32 backlog)
 
 void host_getprotobyname (TrapContext *context, SB, uae_u32 name)
 {
-    struct protoent *p = getprotobyname ((char *)get_real_address (name));
+    char pname[64];
+    struct protoent *p = guest_string (pname, name, sizeof pname) ? getprotobyname (pname) : NULL;
 
-    DEBUG_LOG ("Getprotobyname(%s) = %p\n", get_real_address (name), p);
+    DEBUG_LOG ("Getprotobyname(%s) = %p\n", pname, p);
 
     if (p == NULL) {
         SETERRNO;
@@ -1319,19 +1413,20 @@ void host_getprotobynumber (TrapContext *context, SB, uae_u32 number)
 
 void host_getservbynameport (TrapContext *context, SB, uae_u32 name, uae_u32 proto, uae_u32 type)
 {
-    struct servent *s = (type) ?
-    getservbyport (name, (char *)get_real_address (proto)) :
-    getservbyname ((char *)get_real_address (name), (char *)get_real_address (proto));
+    char sname[64] = "", pname[64] = "";
+    struct servent *s = NULL;
+    bool ok = proto == 0 || guest_string (pname, proto, sizeof pname);
+    const char *protoname = proto ? pname : NULL;
     int size = 20;
     int numaliases = 0;
     uae_u32 aptr;
     int i;
 
-    if (type) {
-        DEBUG_LOG("Getservbyport(%d, %s) = %p\n", name, get_real_address (proto), s);
-    } else {
-        DEBUG_LOG("Getservbyname(%s, %s) = %p\n", get_real_address (name), get_real_address (proto), s);
-    }
+    if (ok && type)
+        s = getservbyport (name, protoname);
+    else if (ok && guest_string (sname, name, sizeof sname))
+        s = getservbyname (sname, protoname);
+    DEBUG_LOG("Getservby%s(%s, %s) = %p\n", type ? "port" : "name", sname, pname, s);
 
     if (s == NULL) {
     SETERRNO;
@@ -1386,12 +1481,17 @@ int host_sbinit (TrapContext *context, SB)
     if (pipe (sb->sockabort) < 0) {
         return 0;
     }
+    if (sb->sockabort[0] >= FD_SETSIZE) {
+        close (sb->sockabort[0]);
+        close (sb->sockabort[1]);
+        return 0;
+    }
 
     if (fcntl (sb->sockabort[0], F_SETFL, O_NONBLOCK) < 0) {
         write_log ("Set nonblock failed %d\n", errno);
     }
 
-    if (uae_sem_init (&sb->sem, 0, 0)) {
+    if (uae_sem_init (&sb->sem, 0, 0) || uae_sem_init (&sb->idle, 0, 1)) {
         write_log ("BSDSOCK: Failed to create semaphore.\n");
         close (sb->sockabort[0]);
         close (sb->sockabort[1]);
@@ -1422,11 +1522,16 @@ void host_sbcleanup (SB)
     }
 
     uae_thread_id thread = sb->thread;
+    /* let a call that is still running come to its end first */
+    sockabort (sb);
+    begin_op (sb);
     close (sb->sockabort[0]);
     close (sb->sockabort[1]);
     for (i = 0; i < sb->dtablesize; i++) {
         if (sb->dtable[i] != -1) {
-            close(sb->dtable[i]);
+            int s = sb->dtable[i];
+            forgetsock (s);
+            close (s);
         }
     }
     sb->action = 0;
@@ -1472,9 +1577,10 @@ uae_u32 host_Inet_NtoA (TrapContext *context, SB, uae_u32 in)
 uae_u32 host_inet_addr (uae_u32 cp)
 {
     uae_u32 addr;
-    char *cp_rp;
+    char cp_rp[64];
 
-    cp_rp = (char *)get_real_address (cp);
+    if (!guest_string (cp_rp, cp, sizeof cp_rp))
+        return 0xffffffff;
 
     addr = htonl (inet_addr (cp_rp));
 
@@ -1515,23 +1621,38 @@ int host_dup2socket (TrapContext *context, SB, int fd1, int fd2) {
             if ((unsigned int) (fd2) >= (unsigned int) sb->dtablesize) {
                 BSDTRACE (("Bad file descriptor (%d)\n", fd2));
                 bsdsocklib_seterrno (sb, 9); /* EBADF */
+                return -1;
             }
             fd2++;
             s2 = getsock (sb, fd2);
+            if (s2 == s1)
+                return 0;
+            s1 = selectable (dup (s1));
+            if (s1 == -1) {
+                SETERRNO;
+                return -1;
+            }
             if (s2 != -1) {
+                forgetsock (s2);
                 close (s2);
             }
-            setsd (context, sb, fd2, dup (s1));
+            setsd (context, sb, fd2, s1);
             BSDTRACE (("0(%d)\n", getsock (sb, fd2)));
             return 0;
         } else {
-            fd2 = getsd (context, sb, 1);
+            s1 = selectable (dup (s1));
+            if (s1 == -1) {
+                SETERRNO;
+                return -1;
+            }
+            fd2 = getsd (context, sb, s1);
             if (fd2 != -1) {
-                setsd (context, sb, fd2, dup (s1));
+                callfdcallback (context, sb, fd2 - 1, FDCB_ALLOC);
                 BSDTRACE (("%d(%d)\n", fd2, getsock (sb, fd2)));
                 return (fd2 - 1);
             } else {
                 BSDTRACE(("-1\n"));
+                close (s1);
                 return -1;
             }
         }
@@ -1558,7 +1679,9 @@ uae_u32 host_getsockopt (SB, uae_u32 sd, uae_u32 level, uae_u32 optname,
 
     if (optlen) {
         len = get_long (optlen);
-        buf = malloc(len);
+        if (len > 256)
+            len = 256;
+        buf = calloc (1, len + sizeof (int));
         if (buf == NULL) {
            return -1;
         }
@@ -1574,7 +1697,7 @@ uae_u32 host_getsockopt (SB, uae_u32 sd, uae_u32 level, uae_u32 optname,
     DEBUG_LOG ("getsockopt: sock AmigaSide %d NativeSide %d, level %d, 'name' %x(%d), len %d -> %d, %d\n",
     sd, s, level, optname, nativeoptname, len, r, errno);
 
-    if (optval) {
+    if (optval && buf) {
         if (r == 0) {
             mapsockoptreturn(nativelevel, nativeoptname, optval, buf);
         }
@@ -1662,6 +1785,7 @@ int host_CloseSocket (TrapContext *context, SB, int sd)
     }
     */
     DEBUG_LOG ("CloseSocket Amiga: %d, NativeSide %d\n", sd, s);
+    forgetsock (s);
     retval = close (s);
     SETERRNO;
     releasesock (context, sb, sd + 1);
@@ -1681,7 +1805,11 @@ void host_closesocketquick (int s)
 
 uae_u32 host_gethostname (uae_u32 name, uae_u32 namelen)
 {
-    return gethostname ((char *)get_real_address (name), namelen);
+    /* The guest has a name of its own, not the host's. */
+    if (namelen == 0 || namelen > 256)
+        namelen = 256;
+    strncpyha (name, "amiga", namelen < 6 ? namelen : 6);
+    return 0;
 }
 
 int init_socket_layer(void)
