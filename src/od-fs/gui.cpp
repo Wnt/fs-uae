@@ -4,6 +4,7 @@
 #include "uae.h"
 #include "gui.h"
 #include "uae/fs.h"
+#include "ctlsock.h"
 
 amiga_led_function g_amiga_led_function = NULL;
 struct _uae_led_data g_uae_led_data = {};
@@ -81,6 +82,7 @@ void gui_flicker_led (int led, int unitnum, int status) {
 void gui_led (int led, int state, int brightness)
 {
     //STUB("led %d state %d", led, state);
+    fsuae_ctlsock_led(led, state != 0);
     int out_led = -1;
     int out_state = state;
 

@@ -50,6 +50,7 @@
 #include "savestate.h"
 #include "custom.h"
 #include "xwin.h"
+#include "gui.h"
 #include "ctlsock.h"
 extern "C" int amiga_send_input_event(int input_event, int state);
 
@@ -93,6 +94,7 @@ extern int g_fsuae_ctl_crop_w, g_fsuae_ctl_crop_h;
 struct Client {
     int fd;
     unsigned gen;
+    bool lamps;     /* has asked for them with LAMPS */
 };
 
 static int g_enabled = -1;
@@ -171,6 +173,69 @@ static void ack(unsigned gen, unsigned long long seq, const char *what)
     snprintf(buf, sizeof(buf), "%llu %s\n", seq, what);
     pthread_mutex_lock(&g_lock);
     ctl_write_locked(gen, buf);
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* ------------------------------------------------------------------ lamps */
+
+/*
+ * LAMPS asks for the lamps of the drives: after its OK comes one line for each,
+ * and one more on every change, "EV LAMP <fd0..fd3|hd|cd> <0|1>", with no
+ * sequence number. The lamp of a floppy drive is lit while its motor runs; a
+ * drive that is asked who it is starts and stops its motor many times within
+ * one frame, so a change is told once a frame, from the poll below.
+ */
+static const struct { int led; const char *word; } g_lamp_words[] = {
+    { LED_DF0, "fd0" }, { LED_DF1, "fd1" }, { LED_DF2, "fd2" },
+    { LED_DF3, "fd3" }, { LED_HD, "hd" }, { LED_CD, "cd" },
+};
+static const size_t g_lamp_count = sizeof(g_lamp_words) / sizeof(*g_lamp_words);
+static bool g_lamp_lit[g_lamp_count];     /* core thread only, like the next */
+static bool g_lamp_told[g_lamp_count];
+
+static void lamp_line_locked(unsigned gen, size_t lamp)
+{
+    char buf[32];
+    snprintf(buf, sizeof(buf), "EV LAMP %s %d\n", g_lamp_words[lamp].word,
+             g_lamp_told[lamp] ? 1 : 0);
+    ctl_write_locked(gen, buf);
+}
+
+void fsuae_ctlsock_led(int led, int lit)
+{
+    for (size_t i = 0; i < g_lamp_count; i++) {
+        if (g_lamp_words[i].led == led)
+            g_lamp_lit[i] = lit != 0;
+    }
+}
+
+static void lamps_poll(void)
+{
+    for (size_t i = 0; i < g_lamp_count; i++) {
+        if (g_lamp_told[i] == g_lamp_lit[i])
+            continue;
+        g_lamp_told[i] = g_lamp_lit[i];
+        pthread_mutex_lock(&g_lock);
+        for (size_t c = 0; c < g_clients.size(); c++) {
+            if (g_clients[c].lamps)
+                lamp_line_locked(g_clients[c].gen, i);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+}
+
+static void lamps_start(unsigned gen, unsigned long long seq)
+{
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%llu OK\n", seq);
+    pthread_mutex_lock(&g_lock);
+    ctl_write_locked(gen, buf);
+    for (size_t c = 0; c < g_clients.size(); c++) {
+        if (g_clients[c].gen == gen)
+            g_clients[c].lamps = true;
+    }
+    for (size_t i = 0; i < g_lamp_count; i++)
+        lamp_line_locked(gen, i);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -287,6 +352,10 @@ static const char *apply_line(unsigned gen, unsigned long long seq, char *verb)
         g_restore_gen = gen;
         return NULL;    /* ack deferred to completion, see drain below */
     }
+    if (!strcmp(verb, "LAMPS")) {
+        lamps_start(gen, seq);
+        return (const char *) -1;   /* already acked */
+    }
     if (!strcmp(verb, "STAT")) {
         char buf[192];
         snprintf(buf, sizeof(buf),
@@ -377,6 +446,7 @@ static void *reader_thread(void *ignored)
                 Client c;
                 c.fd = fd;
                 c.gen = gen;
+                c.lamps = false;
                 g_clients.push_back(c);
                 send_hello(gen);
                 pthread_mutex_unlock(&g_lock);
@@ -487,6 +557,7 @@ void fsuae_ctlsock_poll(void)
         return;
     if (!g_started)
         ctlsock_start();
+    lamps_poll();
 
     for (;;) {
         std::string line;

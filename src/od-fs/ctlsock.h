@@ -22,6 +22,9 @@ int fsuae_ctlsock_enabled(void);
  */
 void fsuae_ctlsock_poll(void);
 
+/* A lamp of the machine is lit or dark (gui.h's LED_ number). Core thread. */
+void fsuae_ctlsock_led(int led, int lit);
+
 #ifdef __cplusplus
 }
 #endif
